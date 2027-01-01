@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"jpcorrect-backend/internal/domain"
 
@@ -144,18 +145,39 @@ func TestRegisterUserRoutesAuthentication(t *testing.T) {
 				}
 			})
 
-			t.Run("invalid token → 401", func(t *testing.T) {
-				f := newUserRouterFixture(t, caller)
+			for _, kind := range []string{"invalid", "expired"} {
+				t.Run(kind+" token → 401", func(t *testing.T) {
+					f := newUserRouterFixture(t, caller)
+					token := "not-a-token"
+					if kind == "expired" {
+						token = f.signer.token(t, supabaseClaims{
+							Email: caller.Email,
+							RegisteredClaims: jwt.RegisteredClaims{
+								Subject:   f.subject.String(),
+								ExpiresAt: jwt.NewNumericDate(time.Now().Add(-time.Minute)),
+							},
+						})
+					}
 
-				rec := f.do(http.MethodGet, "/v1/users/me", "", "Bearer not-a-token", "")
-				require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
-				assert.Equal(t, "UNAUTHORIZED", decodeEnvelope(t, rec).Error.Code)
-			})
+					for _, route := range []struct{ method, path, body string }{
+						{http.MethodGet, "/v1/users/me", ""},
+						{http.MethodPost, "/v1/users/init", `{}`},
+					} {
+						rec := f.do(route.method, route.path, route.body, "Bearer "+token, "")
+						require.Equal(t, http.StatusUnauthorized, rec.Code, "%s: %s", route.path, rec.Body.String())
+						assert.Equal(t, "UNAUTHORIZED", decodeEnvelope(t, rec).Error.Code, route.path)
+					}
+					assert.Empty(t, f.users.getBySupabaseUserIDCalls)
+					assert.Empty(t, f.users.createIfAbsentCalls)
+				})
+			}
 
 			for _, tc := range []struct{ name, subject string }{
 				{"missing subject", ""},
 				{"subject that is not a UUID", "not-a-uuid"},
 				{"nil UUID subject", uuid.Nil.String()},
+				{"UUID wrapped in garbage characters", "x" + uuid.NewString() + "y"},
+				{"38-byte bracketed UUID with a wrong closing character", "{" + uuid.NewString() + "y"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					f := newUserRouterFixture(t, caller)

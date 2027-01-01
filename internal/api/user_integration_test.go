@@ -265,6 +265,8 @@ func TestUserInitRejectsUnusableSubject(t *testing.T) {
 		{"missing subject", ""},
 		{"subject that is not a UUID", "not-a-uuid"},
 		{"nil UUID subject", uuid.Nil.String()},
+		{"UUID wrapped in garbage characters", "x" + uuid.NewString() + "y"},
+		{"38-byte bracketed UUID with a wrong closing character", "{" + uuid.NewString() + "y"},
 	}
 
 	for _, tc := range cases {

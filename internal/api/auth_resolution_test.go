@@ -3,6 +3,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -362,4 +363,50 @@ func TestAuthMiddlewareUsersInitExemption(t *testing.T) {
 			})
 		}
 	})
+}
+
+// TestParseSubject pins the strict UUID representation check: every standard
+// UUID text form still parses, while malformed strings—including the 38-byte
+// values uuid.Parse silently accepts by dropping the first byte and ignoring
+// the last—are rejected.
+func TestParseSubject(t *testing.T) {
+	id := uuid.MustParse("550e8400-e29b-41d4-a716-446655440000")
+
+	valid := []struct {
+		name string
+		raw  string
+	}{
+		{"canonical lowercase", id.String()},
+		{"canonical uppercase", strings.ToUpper(id.String())},
+		{"32 hex digits", strings.ReplaceAll(id.String(), "-", "")},
+		{"brace-wrapped", "{" + id.String() + "}"},
+		{"urn-prefixed", "urn:uuid:" + id.String()},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseSubject(tc.raw)
+			require.NoError(t, err)
+			assert.Equal(t, id, got)
+		})
+	}
+
+	invalid := []struct {
+		name string
+		raw  string
+	}{
+		{"empty", ""},
+		{"not a UUID", "not-a-uuid"},
+		{"nil UUID", uuid.Nil.String()},
+		{"38-byte garbage around a UUID", "x" + id.String() + "y"},
+		{"38-byte wrong closing bracket", "{" + id.String() + "y"},
+		{"38-byte wrong opening bracket", "x" + id.String() + "}"},
+		{"non-hex character", strings.Replace(id.String(), "5", "z", 1)},
+		{"invalid hyphen layout", strings.ReplaceAll(id.String(), "-", "_")},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseSubject(tc.raw)
+			require.Error(t, err)
+		})
+	}
 }

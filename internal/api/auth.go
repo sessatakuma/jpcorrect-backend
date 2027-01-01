@@ -151,8 +151,10 @@ func parseSubject(raw string) (uuid.UUID, error) {
 		return uuid.Nil, errors.New("the access token has no subject")
 	}
 
+	// Parse alone ignores the first and last bytes of a 38-byte input.
+	// Validate also checks that a bracketed subject is enclosed in braces.
 	subject, err := uuid.Parse(raw)
-	if err != nil {
+	if err != nil || uuid.Validate(raw) != nil {
 		return uuid.Nil, errors.New("the access token subject is not a UUID")
 	}
 	if subject == uuid.Nil {
