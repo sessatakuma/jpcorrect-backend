@@ -890,3 +890,56 @@ func TestPracticeWritesWaitForActivityModeChange(t *testing.T) {
 			reloadPracticeActivity(t, db, activityID).Mode)
 	})
 }
+
+// TestPracticeUpdateDoesNotDeadlockWithActivityAndEventSync pins the lock
+// order: a PUT locks Activity (FOR SHARE) before Event (FOR UPDATE), so it does
+// not deadlock with a transaction that updates Activity.mode and then the same
+// Event.mode in one transaction (spec §2.2, §3.4).
+func TestPracticeUpdateDoesNotDeadlockWithActivityAndEventSync(t *testing.T) {
+	router, db, activityID := newPracticeTestEnv(t)
+	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+
+	tx := db.WithContext(context.Background()).Begin()
+	require.NoError(t, tx.Error)
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback().Error
+		}
+	}()
+
+	require.NoError(t, tx.Model(&domain.Activity{}).Where("id = ?", activityID).
+		Update("mode", domain.ActivityModeConversation).Error)
+
+	body := `{"title":"concurrent update","start_time":"2026-02-01T00:00:00Z"}`
+	done := startPracticeRequest(router, http.MethodPut,
+		"/v1/practices/"+event.ID.String(), body)
+
+	// The PUT must be waiting for the Activity lock before it touches the Event.
+	waitForBlockedActivityShareLock(t, db, 5*time.Second)
+
+	eventDone := make(chan error, 1)
+	go func() {
+		eventDone <- tx.Model(&domain.Event{}).Where("id = ?", event.ID).
+			Update("mode", domain.EventModeConversation).Error
+	}()
+
+	select {
+	case err := <-eventDone:
+		require.NoError(t, err, "updating the Event must not deadlock with the concurrent PUT")
+	case <-time.After(5 * time.Second):
+		t.Fatal("updating the Event did not complete while the PUT was waiting")
+	}
+	require.NoError(t, tx.Commit().Error)
+	committed = true
+
+	rec := awaitPracticeResponse(t, done, 5*time.Second)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	storedEvent := reloadPracticeEvent(t, db, event.ID)
+	storedActivity := reloadPracticeActivity(t, db, activityID)
+	assert.Equal(t, domain.ActivityModeConversation, storedActivity.Mode)
+	assert.Equal(t, domain.EventMode(storedActivity.Mode), storedEvent.Mode,
+		"the Event mode must match the Activity mode after both writes")
+	assert.Equal(t, "concurrent update", storedEvent.Title)
+}

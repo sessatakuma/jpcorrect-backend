@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
+	"sort"
 
 	"jpcorrect-backend/internal/domain"
 	"jpcorrect-backend/internal/repository"
@@ -154,15 +156,13 @@ func applyPracticeInput(practice *domain.Event, provided map[string]json.RawMess
 	return nil
 }
 
-// lookupPracticeActivityMode locks the target Activity FOR SHARE and loads its
-// authoritative mode. Locking it in the same transaction as the Event write
-// prevents a concurrent Activity.mode update from committing in between, so the
-// Event always mirrors the latest committed mode. A missing Activity keeps the
-// previous FK violation behaviour: callers render ErrHasRelatedRecords as 409
-// RELATED_RECORDS_EXIST.
-func lookupPracticeActivityMode(tx *gorm.DB, activityID uuid.UUID) (domain.ActivityMode, error) {
+// lockPracticeActivityForShare locks one Activity FOR SHARE and loads its
+// authoritative mode. A missing Activity keeps the previous FK violation
+// behaviour: callers render ErrHasRelatedRecords as 409 RELATED_RECORDS_EXIST.
+func lockPracticeActivityForShare(tx *gorm.DB, activityID uuid.UUID) (domain.ActivityMode, error) {
 	var activity domain.Activity
 	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+		Select("id", "mode").
 		First(&activity, "id = ?", activityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", domain.ErrHasRelatedRecords
@@ -170,6 +170,45 @@ func lookupPracticeActivityMode(tx *gorm.DB, activityID uuid.UUID) (domain.Activ
 		return "", repository.MapGormError(err)
 	}
 	return activity.Mode, nil
+}
+
+// lockPracticeActivitiesForShare locks every distinct Activity FOR SHARE in
+// UUID order, so two transactions that touch the same pair of Activities agree
+// on the lock order and cannot deadlock with each other.
+func lockPracticeActivitiesForShare(tx *gorm.DB, activityIDs ...uuid.UUID) (map[uuid.UUID]domain.ActivityMode, error) {
+	seen := make(map[uuid.UUID]bool, len(activityIDs))
+	unique := make([]uuid.UUID, 0, len(activityIDs))
+	for _, id := range activityIDs {
+		if id == uuid.Nil || seen[id] {
+			continue
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	sort.Slice(unique, func(i, j int) bool {
+		return bytes.Compare(unique[i][:], unique[j][:]) < 0
+	})
+
+	modes := make(map[uuid.UUID]domain.ActivityMode, len(unique))
+	for _, id := range unique {
+		mode, err := lockPracticeActivityForShare(tx, id)
+		if err != nil {
+			return nil, err
+		}
+		modes[id] = mode
+	}
+	return modes, nil
+}
+
+// peekPracticeEventActivityID reads the Event's Activity without locking it, so
+// the caller can lock that Activity FOR SHARE before locking the Event FOR
+// UPDATE. The Event lock later confirms whether the Activity changed meanwhile.
+func peekPracticeEventActivityID(tx *gorm.DB, eventID uuid.UUID) (uuid.UUID, error) {
+	var event domain.Event
+	if err := tx.Select("activity_id").First(&event, "id = ?", eventID).Error; err != nil {
+		return uuid.Nil, repository.MapGormError(err)
+	}
+	return event.ActivityID, nil
 }
 
 // applyPracticeMode enforces spec §2.1 / §2.2: Activity.mode is the source of
@@ -245,7 +284,7 @@ func (a *API) PracticeCreateHandler(c *gin.Context) {
 
 	if a.db != nil {
 		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-			activityMode, err := lookupPracticeActivityMode(tx, practice.ActivityID)
+			activityMode, err := lockPracticeActivityForShare(tx, practice.ActivityID)
 			if err != nil {
 				return err
 			}
@@ -313,18 +352,51 @@ func (a *API) PracticeUpdateHandler(c *gin.Context) {
 
 	if a.db != nil {
 		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			// Lock order is Activity (FOR SHARE) then Event (FOR UPDATE), the
+			// same order any transaction that syncs Activity.mode and the
+			// practice Event.mode uses. Acquiring the Event first would deadlock
+			// with that sync transaction.
+			activityIDs := make([]uuid.UUID, 0, 2)
+			if practice.ActivityID != uuid.Nil {
+				activityIDs = append(activityIDs, practice.ActivityID)
+			}
+			peekedActivityID, err := peekPracticeEventActivityID(tx, id)
+			if err != nil {
+				return err
+			}
+			activityIDs = append(activityIDs, peekedActivityID)
+
+			activityModes, err := lockPracticeActivitiesForShare(tx, activityIDs...)
+			if err != nil {
+				return err
+			}
+
 			var existing domain.Event
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
 				First(&existing, "id = ?", id).Error; err != nil {
 				return repository.MapGormError(err)
 			}
 
+			// The Event may have moved to another Activity between the peek
+			// and the Event lock; lock that Activity too before reading mode.
+			if _, locked := activityModes[existing.ActivityID]; !locked {
+				mode, err := lockPracticeActivityForShare(tx, existing.ActivityID)
+				if err != nil {
+					return err
+				}
+				activityModes[existing.ActivityID] = mode
+			}
+
 			if err := applyPracticeInput(practice, provided, &existing); err != nil {
 				return err
 			}
-			activityMode, err := lookupPracticeActivityMode(tx, practice.ActivityID)
-			if err != nil {
-				return err
+			activityMode, locked := activityModes[practice.ActivityID]
+			if !locked {
+				mode, err := lockPracticeActivityForShare(tx, practice.ActivityID)
+				if err != nil {
+					return err
+				}
+				activityMode = mode
 			}
 			if err := applyPracticeMode(practice, provided, activityMode); err != nil {
 				return err
