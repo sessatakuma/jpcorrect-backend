@@ -1306,7 +1306,7 @@ const docTemplate = `{
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                            "$ref": "#/definitions/internal_api.LegacyMistakeRequest"
                         }
                     }
                 ],
@@ -1314,7 +1314,7 @@ const docTemplate = `{
                     "201": {
                         "description": "Created",
                         "schema": {
-                            "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                            "$ref": "#/definitions/internal_api.LegacyMistakeResponse"
                         }
                     },
                     "400": {
@@ -1370,7 +1370,7 @@ const docTemplate = `{
                         "schema": {
                             "type": "array",
                             "items": {
-                                "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                                "$ref": "#/definitions/internal_api.LegacyMistakeResponse"
                             }
                         }
                     },
@@ -1421,7 +1421,7 @@ const docTemplate = `{
                         "schema": {
                             "type": "array",
                             "items": {
-                                "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                                "$ref": "#/definitions/internal_api.LegacyMistakeResponse"
                             }
                         }
                     },
@@ -1470,7 +1470,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                            "$ref": "#/definitions/internal_api.LegacyMistakeResponse"
                         }
                     },
                     "400": {
@@ -1523,7 +1523,7 @@ const docTemplate = `{
                         "in": "body",
                         "required": true,
                         "schema": {
-                            "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                            "$ref": "#/definitions/internal_api.LegacyMistakeRequest"
                         }
                     }
                 ],
@@ -1531,7 +1531,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/jpcorrect-backend_internal_domain.Mistake"
+                            "$ref": "#/definitions/internal_api.LegacyMistakeResponse"
                         }
                     },
                     "400": {
@@ -2990,6 +2990,88 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_api.LegacyMistakeRequest": {
+            "type": "object",
+            "properties": {
+                "comment": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "end_offset_sec": {
+                    "type": "number"
+                },
+                "event_id": {
+                    "type": "string"
+                },
+                "fixed_text": {
+                    "type": "string"
+                },
+                "mistake_id": {
+                    "type": "string"
+                },
+                "note": {
+                    "type": "string"
+                },
+                "origin_text": {
+                    "type": "string"
+                },
+                "start_offset_sec": {
+                    "type": "number"
+                },
+                "type": {
+                    "$ref": "#/definitions/jpcorrect-backend_internal_domain.MistakeType"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_api.LegacyMistakeResponse": {
+            "type": "object",
+            "properties": {
+                "comment": {
+                    "type": "string"
+                },
+                "created_at": {
+                    "type": "string"
+                },
+                "end_offset_sec": {
+                    "type": "number"
+                },
+                "event_id": {
+                    "type": "string"
+                },
+                "fixed_text": {
+                    "type": "string"
+                },
+                "mistake_id": {
+                    "type": "string"
+                },
+                "note": {
+                    "type": "string"
+                },
+                "origin_text": {
+                    "type": "string"
+                },
+                "start_offset_sec": {
+                    "type": "number"
+                },
+                "type": {
+                    "$ref": "#/definitions/jpcorrect-backend_internal_domain.MistakeType"
+                },
+                "updated_at": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_api.MarkAccentRequest": {
             "type": "object",
             "properties": {
@@ -3314,11 +3396,18 @@ const docTemplate = `{
         "jpcorrect-backend_internal_domain.Event": {
             "type": "object",
             "properties": {
+                "activity_id": {
+                    "description": "v1.2 additions (spec §2.1).",
+                    "type": "string"
+                },
                 "actual_duration": {
                     "type": "number"
                 },
                 "created_at": {
                     "type": "string"
+                },
+                "current_step": {
+                    "type": "integer"
                 },
                 "deleted_at": {
                     "$ref": "#/definitions/gorm.DeletedAt"
@@ -3332,6 +3421,9 @@ const docTemplate = `{
                 "expected_duration": {
                     "type": "number"
                 },
+                "kind": {
+                    "$ref": "#/definitions/jpcorrect-backend_internal_domain.EventKind"
+                },
                 "mode": {
                     "$ref": "#/definitions/jpcorrect-backend_internal_domain.EventMode"
                 },
@@ -3341,8 +3433,23 @@ const docTemplate = `{
                 "record_link": {
                     "type": "string"
                 },
+                "recording_ended_at": {
+                    "type": "string"
+                },
+                "recording_started_at": {
+                    "type": "string"
+                },
+                "recording_started_by": {
+                    "type": "string"
+                },
                 "start_time": {
                     "type": "string"
+                },
+                "step_durations": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
                 },
                 "title": {
                     "type": "string"
@@ -3386,18 +3493,27 @@ const docTemplate = `{
                 "EventAttendeeRoleEmcee"
             ]
         },
+        "jpcorrect-backend_internal_domain.EventKind": {
+            "type": "string",
+            "enum": [
+                "practice",
+                "review"
+            ],
+            "x-enum-varnames": [
+                "EventKindPractice",
+                "EventKindReview"
+            ]
+        },
         "jpcorrect-backend_internal_domain.EventMode": {
             "type": "string",
             "enum": [
                 "report",
                 "conversation",
-                "discussion",
                 "review"
             ],
             "x-enum-varnames": [
                 "EventModeReport",
                 "EventModeConversation",
-                "EventModeDiscussion",
                 "EventModeReview"
             ]
         },
@@ -3491,47 +3607,6 @@ const docTemplate = `{
                 }
             }
         },
-        "jpcorrect-backend_internal_domain.Mistake": {
-            "type": "object",
-            "properties": {
-                "comment": {
-                    "type": "string"
-                },
-                "created_at": {
-                    "type": "string"
-                },
-                "end_offset_sec": {
-                    "type": "number"
-                },
-                "event_id": {
-                    "type": "string"
-                },
-                "fixed_text": {
-                    "type": "string"
-                },
-                "mistake_id": {
-                    "type": "string"
-                },
-                "note": {
-                    "type": "string"
-                },
-                "origin_text": {
-                    "type": "string"
-                },
-                "start_offset_sec": {
-                    "type": "number"
-                },
-                "type": {
-                    "$ref": "#/definitions/jpcorrect-backend_internal_domain.MistakeType"
-                },
-                "updated_at": {
-                    "type": "string"
-                },
-                "user_id": {
-                    "type": "string"
-                }
-            }
-        },
         "jpcorrect-backend_internal_domain.MistakeType": {
             "type": "string",
             "enum": [
@@ -3620,6 +3695,10 @@ const docTemplate = `{
                 },
                 "status": {
                     "$ref": "#/definitions/jpcorrect-backend_internal_domain.UserStatus"
+                },
+                "supabase_user_id": {
+                    "description": "SupabaseUserID is the Supabase Auth user UUID looked up from JWT.sub\n(spec §2.1). It is nullable: a row created before the mapping exists has\nno value yet. The unique index doubles as the lookup index. It is a UUID\ncolumn, not text, so PostgreSQL rejects a malformed identifier.",
+                    "type": "string"
                 },
                 "timezone": {
                     "type": "string"
