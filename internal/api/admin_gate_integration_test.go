@@ -252,6 +252,8 @@ func (f *adminGateFixture) fixturePath(t *testing.T, pattern string) string {
 			}
 		case ":event_id":
 			segments[i] = f.practice.ID.String()
+		case ":guild_id":
+			segments[i] = f.guild.ID.String()
 		case ":user_id":
 			if resource == "guild-attendees" {
 				segments[i] = f.leader.ID.String()
@@ -261,7 +263,9 @@ func (f *adminGateFixture) fixturePath(t *testing.T, pattern string) string {
 		}
 	}
 
-	return strings.Join(segments, "/")
+	path := strings.Join(segments, "/")
+	require.NotContains(t, path, ":", "route %q has an unmapped path parameter", pattern)
+	return path
 }
 
 // TestSystemAdminRoutesRejectNonAdmins covers the first acceptance criterion:
