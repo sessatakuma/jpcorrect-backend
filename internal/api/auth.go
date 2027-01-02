@@ -66,57 +66,6 @@ func (a *API) ShutdownJWKS() {
 	a.jwksCache = nil
 }
 
-// AuthMiddleware returns a Gin middleware that validates JWT tokens.
-//
-// Every authenticated request runs it in every GIN_MODE (spec §1.2 item 6):
-// there is no debug skip and no header-based identity. After the JWKS check the
-// middleware resolves the internal User row from the token's `sub` and stores it
-// in the context for currentUser. The one exemption is POST /v1/users/init,
-// which creates the row and therefore skips only the DB lookup (§1.2 item 4).
-//
-// A verified `sub` that is not a UUID gets a route-specific answer: 401 here on
-// every route that resolves a user, and 400 INVALID_REQUEST from users/init
-// itself (spec §2.1). Neither case reaches the repository.
-func (a *API) AuthMiddleware() gin.HandlerFunc {
-	return func(c *gin.Context) {
-		auth, err := a.verifyToken(c)
-		if err != nil {
-			writeError(c, err)
-			c.Abort()
-			return
-		}
-
-		c.Set(supabaseAuthContextKey, auth)
-
-		if isUsersInitRequest(c) {
-			c.Next()
-			return
-		}
-
-		subject, err := parseSubject(auth.Subject)
-		if err != nil {
-			writeError(c, errorWithMessage(domain.ErrUnauthorized, "invalid token claims"))
-			c.Abort()
-			return
-		}
-
-		user, err := a.userRepo.GetBySupabaseUserID(c.Request.Context(), subject)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				writeError(c, errorWithMessage(domain.ErrUserNotInitialized, "call POST /v1/users/init to create your account"))
-				c.Abort()
-				return
-			}
-			writeError(c, err)
-			c.Abort()
-			return
-		}
-		c.Set(userContextKey, user)
-
-		c.Next()
-	}
-}
-
 const (
 	// userContextKey holds the *domain.User every authenticated handler reads
 	// through currentUser (spec §1.2 item 2). The retired keys were "userID".
