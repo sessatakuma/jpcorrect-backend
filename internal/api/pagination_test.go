@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +33,39 @@ func newPageQueryContext(t *testing.T, rawQuery string) *gin.Context {
 // newPage.
 func feedPostKey(post domain.FeedPost) repository.PageCursor {
 	return repository.PageCursor{CreatedAt: post.CreatedAt, ID: post.ID}
+}
+
+// nonCanonicalBase64Tail returns a cursor that decodes to the same bytes as
+// cursor but sets an unused tail bit. RawURLEncoding.DecodeString accepts it,
+// while a canonical re-encoding differs.
+func nonCanonicalBase64Tail(t *testing.T, cursor string) string {
+	t.Helper()
+
+	payload, err := base64.RawURLEncoding.DecodeString(cursor)
+	require.NoError(t, err)
+	require.Equal(t, cursor, base64.RawURLEncoding.EncodeToString(payload),
+		"the fixture cursor must already be canonical")
+
+	encoded := []byte(cursor)
+	if len(payload)%3 == 0 {
+		// No unused bits when the payload length is a multiple of 3; a
+		// trailing space is valid JSON and leaves some.
+		payload = append(payload, ' ')
+		encoded = []byte(base64.RawURLEncoding.EncodeToString(payload))
+	}
+
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+	last := strings.IndexByte(alphabet, encoded[len(encoded)-1])
+	require.GreaterOrEqual(t, last, 0)
+	require.Less(t, last+1, len(alphabet), "the final symbol needs room to flip an unused tail bit")
+	encoded[len(encoded)-1] = alphabet[last+1]
+
+	mutated := string(encoded)
+	decoded, err := base64.RawURLEncoding.DecodeString(mutated)
+	require.NoError(t, err)
+	require.Equal(t, payload, decoded, "the noncanonical tail must decode to the same bytes")
+	require.NotEqual(t, mutated, base64.RawURLEncoding.EncodeToString(decoded))
+	return mutated
 }
 
 // requireInvalidRequest asserts that err is a malformed-request error and that
@@ -111,6 +146,39 @@ func TestParsePageQueryCursor(t *testing.T) {
 	assert.Equal(t, id, query.Cursor.ID)
 }
 
+// TestParsePageQueryCursorAcceptsLegalUUIDForms keeps the accepted UUID forms
+// of uuid.Parse (36-char, braced, urn:uuid: and 32-char hex) working now that
+// uuid.Validate also guards the field.
+func TestParsePageQueryCursorAcceptsLegalUUIDForms(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	id := uuid.MustParse("8b0d3a3e-1f6f-4f0e-9a3e-2b7c1d4e5f60")
+	createdAt := time.Date(2026, 10, 19, 12, 34, 56, 123456000, time.UTC)
+
+	forms := map[string]string{
+		"canonical": id.String(),
+		"braced":    "{" + id.String() + "}",
+		"urn":       "urn:uuid:" + id.String(),
+		"raw hex":   strings.ReplaceAll(id.String(), "-", ""),
+	}
+
+	for name, form := range forms {
+		t.Run(name, func(t *testing.T) {
+			payload, err := json.Marshal(pageCursorPayload{
+				CreatedAt: createdAt.Format(pageCursorTimeLayout),
+				ID:        form,
+			})
+			require.NoError(t, err)
+			cursor := base64.RawURLEncoding.EncodeToString(payload)
+
+			query, err := parsePageQuery(newPageQueryContext(t, "?cursor="+cursor))
+			require.NoError(t, err)
+			require.NotNil(t, query.Cursor)
+			assert.Equal(t, id, query.Cursor.ID)
+		})
+	}
+}
+
 // TestParsePageQueryMalformedCursor covers every way a cursor can be broken:
 // bad base64, bad JSON, a bad timestamp and a bad UUID. All of them are the
 // same 400 INVALID_REQUEST the §1.5 envelope defines.
@@ -183,6 +251,28 @@ func TestParsePageQueryMalformedCursor(t *testing.T) {
 			name:            "id that is not a UUID",
 			cursor:          cursorWith(`{"created_at":"2026-10-19T12:34:56.000000Z","id":"42"}`),
 			wantMessagePart: "id",
+		},
+		{
+			// uuid.Parse only examines the middle 36 bytes of a 38-byte
+			// string, so it must not be the only check: the outer bytes here
+			// are not braces.
+			name:            "id with invalid 38-byte outer bytes",
+			cursor:          cursorWith(`{"created_at":"2026-10-19T12:34:56.000000Z","id":"x0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0z"}`),
+			wantMessagePart: "id",
+		},
+		{
+			// RawURLEncoding.DecodeString ignores CR/LF, so a cursor with an
+			// embedded newline must still be rejected as noncanonical base64.
+			name:            "base64 with an embedded newline",
+			cursor:          url.QueryEscape(valid[:4] + "\n" + valid[4:]),
+			wantMessagePart: "base64",
+		},
+		{
+			// DecodeString tolerates non-zero unused tail bits; only the
+			// canonical re-encoding the server emits is accepted.
+			name:            "base64 with noncanonical tail bits",
+			cursor:          nonCanonicalBase64Tail(t, valid),
+			wantMessagePart: "base64",
 		},
 		{
 			name:            "id is not a string",
@@ -409,5 +499,28 @@ func TestPaginatedRequestErrorsUseEnvelope(t *testing.T) {
 		assert.Equal(t, "INVALID_REQUEST", decodeEnvelope(t, rec).Error.Code, target)
 	}
 
+	id := uuid.New()
+	valid := encodePageCursor(repository.PageCursor{
+		CreatedAt: time.Date(2026, 10, 19, 12, 34, 56, 0, time.UTC),
+		ID:        id,
+	})
+	badUUID := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"created_at":"2026-10-19T12:34:56.000000Z","id":"x0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0z"}`,
+	))
+	newlineCursor := valid[:4] + "\n" + valid[4:]
+	tailCursor := nonCanonicalBase64Tail(t, valid)
+
+	for _, cursor := range []string{
+		badUUID,
+		newlineCursor,
+		tailCursor,
+	} {
+		target := "/things?cursor=" + url.QueryEscape(cursor)
+		rec := serve(target)
+		require.Equal(t, http.StatusBadRequest, rec.Code, target)
+		assert.Equal(t, "INVALID_REQUEST", decodeEnvelope(t, rec).Error.Code, target)
+	}
+
 	assert.Equal(t, http.StatusNoContent, serve("/things?limit=20").Code)
+	assert.Equal(t, http.StatusNoContent, serve("/things?cursor="+url.QueryEscape(valid)).Code)
 }

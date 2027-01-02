@@ -69,8 +69,12 @@ type pageResponse[T any] struct {
 //   - a limit that is not an integer, or is below 1, is a malformed request:
 //     errorWithMessage(domain.ErrInvalidRequest, ...) renders the §1.5 envelope
 //     with 400 INVALID_REQUEST;
-//   - a cursor that is not valid unpadded URL-safe base64, not JSON, or carries
-//     an unparsable created_at or id is malformed in the same way.
+//   - a cursor that is not valid canonical unpadded URL-safe base64, not JSON,
+//     or carries an unparsable created_at or id is malformed in the same way.
+//     Canonical means the exact bytes the server encodes: the decoder's
+//     tolerated CR/LF and non-zero tail bits are rejected, and the id must pass
+//     uuid.Validate as well as uuid.Parse because Parse ignores the outer bytes
+//     of a bracketed 38-byte string.
 //
 // Every error returned is already wrapped for writeError, so a handler only has
 // to writeError(c, err) and return.
@@ -169,6 +173,13 @@ func decodePageCursor(raw string) (*repository.PageCursor, error) {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor is not valid base64")
 	}
 
+	// DecodeString ignores CR/LF and tolerates non-zero unused tail bits, so
+	// compare against the canonical re-encoding: only the exact form
+	// encodePageCursor emits is accepted.
+	if base64.RawURLEncoding.EncodeToString(payload) != raw {
+		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor is not valid base64")
+	}
+
 	var decoded pageCursorPayload
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor is not valid JSON")
@@ -179,6 +190,12 @@ func decodePageCursor(raw string) (*repository.PageCursor, error) {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor has an invalid created_at")
 	}
 
+	// Validate checks the wrapper characters that Parse ignores for 38-byte
+	// strings; Parse then yields the UUID. Validate still accepts the same
+	// legal input forms as Parse (36-char, urn:uuid:, braced, 32-char hex).
+	if err := uuid.Validate(decoded.ID); err != nil {
+		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor has an invalid id")
+	}
 	id, err := uuid.Parse(decoded.ID)
 	if err != nil {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor has an invalid id")
