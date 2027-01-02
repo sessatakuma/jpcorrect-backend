@@ -250,8 +250,12 @@ The retained legacy raw CRUD routes are admin-only management routes:
 `/v1/{mistakes,practices,guild-attendees,transcripts,event-attendees}/*`, raw
 `POST`/`PUT`/`DELETE /v1/users*` and `DELETE /v1/guilds/{id}` answer 403
 `FORBIDDEN` unless the caller's stored `user.role` is `admin`. A guild master
-and a `staff` user are not admins. For local work, give your own account that
-role directly in the database (no endpoint changes roles):
+and a `staff` user are not admins.
+
+The first system admin has to be created directly in the database by an
+operator; no product or self-service API can promote an account. A system
+admin can still change roles through the gated raw `PUT /v1/users/:id` route.
+For local work, give your own account that role directly in the database:
 
 ```sql
 UPDATE "user" SET role = 'admin' WHERE email = 'you@example.com';

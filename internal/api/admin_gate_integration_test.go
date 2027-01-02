@@ -218,10 +218,61 @@ func assertEnvelopeCode(t *testing.T, rec *httptest.ResponseRecorder, wantStatus
 	assert.Empty(t, env.Error.Details)
 }
 
+// fixturePath turns a gin route pattern into a request path whose parameters
+// address real fixture rows. Using real IDs means a regression that lets a
+// resource owner or guild master through the gate reaches the handler instead
+// of failing a lookup, so the 403 assertion catches it.
+func (f *adminGateFixture) fixturePath(t *testing.T, pattern string) string {
+	t.Helper()
+
+	segments := strings.Split(pattern, "/")
+	require.Greater(t, len(segments), 2, "route %q has no /v1 resource segment", pattern)
+	resource := segments[2]
+
+	for i, segment := range segments {
+		switch segment {
+		case ":id":
+			switch resource {
+			case "users":
+				segments[i] = f.owner.ID.String()
+			case "guilds":
+				segments[i] = f.guild.ID.String()
+			case "mistakes":
+				segments[i] = f.mistake.ID.String()
+			case "practices":
+				segments[i] = f.practice.ID.String()
+			case "guild-attendees":
+				segments[i] = f.masterAttendee.ID.String()
+			case "transcripts":
+				segments[i] = f.transcript.ID.String()
+			case "event-attendees":
+				segments[i] = f.eventAttendee.ID.String()
+			default:
+				t.Fatalf("route %q has an unmapped :id resource %q", pattern, resource)
+			}
+		case ":event_id":
+			segments[i] = f.practice.ID.String()
+		case ":user_id":
+			if resource == "guild-attendees" {
+				segments[i] = f.leader.ID.String()
+			} else {
+				segments[i] = f.owner.ID.String()
+			}
+		}
+	}
+
+	return strings.Join(segments, "/")
+}
+
 // TestSystemAdminRoutesRejectNonAdmins covers the first acceptance criterion:
-// every listed route answers 403 for an authenticated plain user, the resource
+// every listed route answers 403 for an authenticated non-member, the resource
 // owner, a guild master and a staff user, and 401 without a JWT or with an
 // invalid one, in both gin modes.
+//
+// Each path addresses real fixture rows (the owner's own mistake, transcript,
+// event-attendee, user and practice; the master's guild and practice), so an
+// ownership-based bypass regression reaches the handler rather than a missing
+// row, and the 403 assertion catches it.
 //
 // Every request carries a malformed body, so a 403 also proves the gate decided
 // before the handler parsed anything: a body-reading route would answer 400.
@@ -247,6 +298,7 @@ func TestSystemAdminRoutesRejectNonAdmins(t *testing.T) {
 		{"resource owner", f.token(t, f.owner), http.StatusForbidden, "FORBIDDEN"},
 		{"guild master", f.token(t, f.leader), http.StatusForbidden, "FORBIDDEN"},
 		{"staff", f.token(t, f.staff), http.StatusForbidden, "FORBIDDEN"},
+		{"non-member", f.token(t, f.target), http.StatusForbidden, "FORBIDDEN"},
 		{"custom admin claim", adminClaimToken, http.StatusForbidden, "FORBIDDEN"},
 	}
 
@@ -256,7 +308,7 @@ func TestSystemAdminRoutesRejectNonAdmins(t *testing.T) {
 
 			for _, key := range systemAdminRoutes() {
 				method, pattern := splitRouteKey(t, key)
-				path := concretePath(t, pattern)
+				path := f.fixturePath(t, pattern)
 
 				for _, caller := range callers {
 					t.Run(key+" as "+caller.name, func(t *testing.T) {
