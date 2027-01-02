@@ -105,9 +105,6 @@ func TestActivityStatusTransitionStampsAfterRowLock(t *testing.T) {
 		done <- outcome{moved: moved, err: err}
 	}()
 	waitForBlockedActivityUpdateLock(t, db, 5*time.Second)
-	// The wait is confirmed; keep the lock held briefly so the release
-	// timestamp is measurably later than the blocked query's start.
-	time.Sleep(50 * time.Millisecond)
 
 	var releaseTS time.Time
 	require.NoError(t, tx.Raw("SELECT clock_timestamp()").Row().Scan(&releaseTS))

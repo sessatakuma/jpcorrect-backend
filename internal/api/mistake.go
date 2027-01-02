@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"time"
 
 	"jpcorrect-backend/internal/domain"
 	"jpcorrect-backend/internal/repository"
@@ -15,9 +16,73 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// decodeMistakeInput decodes the legacy Mistake request body and returns the
-// top-level JSON keys it carried. A JSON null body is rejected instead of
-// leaving a zero Mistake to panic or overwrite the row.
+// legacyMistakeResponse keeps the pre-v1.2 Mistake JSON contract. The legacy
+// raw CRUD routes predate spec §2.1, so they must not expose (or accept) the
+// four new columns confidence, latest_correction_text,
+// latest_correction_source and interacted_at; issue #78 owns the admin gateway
+// and #100 owns the §3.11.4 visibility rules. Field names match the fields
+// that already existed on main before this branch.
+type legacyMistakeResponse struct {
+	ID             uuid.UUID          `json:"mistake_id"`
+	EventID        uuid.UUID          `json:"event_id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	Type           domain.MistakeType `json:"type"`
+	OriginText     string             `json:"origin_text"`
+	FixedText      string             `json:"fixed_text"`
+	StartOffsetSec float64            `json:"start_offset_sec"`
+	EndOffsetSec   float64            `json:"end_offset_sec"`
+	Comment        *string            `json:"comment"`
+	Note           *string            `json:"note"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+}
+
+func toLegacyMistakeResponse(mistake *domain.Mistake) legacyMistakeResponse {
+	return legacyMistakeResponse{
+		ID:             mistake.ID,
+		EventID:        mistake.EventID,
+		UserID:         mistake.UserID,
+		Type:           mistake.Type,
+		OriginText:     mistake.OriginText,
+		FixedText:      mistake.FixedText,
+		StartOffsetSec: mistake.StartOffsetSec,
+		EndOffsetSec:   mistake.EndOffsetSec,
+		Comment:        mistake.Comment,
+		Note:           mistake.Note,
+		CreatedAt:      mistake.CreatedAt,
+		UpdatedAt:      mistake.UpdatedAt,
+	}
+}
+
+func toLegacyMistakeResponses(mistakes []*domain.Mistake) []legacyMistakeResponse {
+	out := make([]legacyMistakeResponse, len(mistakes))
+	for i, mistake := range mistakes {
+		out[i] = toLegacyMistakeResponse(mistake)
+	}
+	return out
+}
+
+// legacyMistakeV12Fields are the spec §2.1 columns added in this schema layer.
+var legacyMistakeV12Fields = []string{
+	"confidence",
+	"latest_correction_text",
+	"latest_correction_source",
+	"interacted_at",
+}
+
+// rejectLegacyMistakeV12Fields rejects any legacy request that explicitly
+// carries one of the v1.2 columns instead of silently dropping it. Omitted
+// fields keep their DB defaults on create and their stored values on update.
+func rejectLegacyMistakeV12Fields(provided map[string]json.RawMessage) error {
+	for _, field := range legacyMistakeV12Fields {
+		if _, ok := provided[field]; ok {
+			return errorWithMessage(domain.ErrInvalidRequest,
+				field+" is not accepted by the legacy mistake routes")
+		}
+	}
+	return nil
+}
+
 func decodeMistakeInput(c *gin.Context) (*domain.Mistake, map[string]json.RawMessage, error) {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -39,134 +104,14 @@ func decodeMistakeInput(c *gin.Context) (*domain.Mistake, map[string]json.RawMes
 	return mistake, provided, nil
 }
 
-func validMistakeConfidence(v domain.MistakeConfidence) bool {
-	switch v {
-	case domain.MistakeConfidenceLow, domain.MistakeConfidenceMedium, domain.MistakeConfidenceHigh:
-		return true
-	}
-	return false
-}
-
-func validMistakeCorrectionSource(v domain.MistakeCorrectionSource) bool {
-	switch v {
-	case domain.MistakeCorrectionSourceInitial, domain.MistakeCorrectionSourceChatbot:
-		return true
-	}
-	return false
-}
-
-// validateMistakeUpdateEnums checks the enum fields the request itself
-// supplied, before any database transaction is opened.
-func validateMistakeUpdateEnums(mistake *domain.Mistake, provided map[string]json.RawMessage) error {
-	if _, ok := provided["confidence"]; ok && !validMistakeConfidence(mistake.Confidence) {
-		return errorWithMessage(domain.ErrInvalidRequest,
-			"confidence must be one of low, medium, high")
-	}
-	if _, ok := provided["latest_correction_source"]; ok && !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
-		return errorWithMessage(domain.ErrInvalidRequest,
-			"latest_correction_source must be one of initial, chatbot")
-	}
-	return nil
-}
-
-// applyMistakeOmittedFields copies the stored v1.2 fields for keys the legacy
-// request omitted, so a full-row Save never blanks them.
-func applyMistakeOmittedFields(mistake *domain.Mistake, provided map[string]json.RawMessage, existing *domain.Mistake) {
-	if _, ok := provided["confidence"]; !ok {
-		mistake.Confidence = existing.Confidence
-	}
-	if _, ok := provided["latest_correction_source"]; !ok {
-		mistake.LatestCorrectionSource = existing.LatestCorrectionSource
-	}
-	if _, ok := provided["latest_correction_text"]; !ok {
-		mistake.LatestCorrectionText = existing.LatestCorrectionText
-	}
-	if _, ok := provided["interacted_at"]; !ok {
-		mistake.InteractedAt = existing.InteractedAt
-	}
-}
-
-// callerIDFromContext returns the UUID stored by AuthMiddleware or the debug
-// caller middleware. A missing or malformed value is treated as anonymous.
-func callerIDFromContext(c *gin.Context) (uuid.UUID, bool) {
-	value, ok := c.Get("userID")
-	if !ok {
-		return uuid.Nil, false
-	}
-	raw, ok := value.(string)
-	if !ok {
-		return uuid.Nil, false
-	}
-	id, err := uuid.Parse(raw)
-	if err != nil || id == uuid.Nil {
-		return uuid.Nil, false
-	}
-	return id, true
-}
-
-// isMistakeOwner reports whether the caller is the Mistake's user, accepting
-// either the legacy user id or that user's Supabase Auth id.
-func (a *API) isMistakeOwner(c *gin.Context, mistake *domain.Mistake) bool {
-	callerID, ok := callerIDFromContext(c)
-	if !ok || mistake == nil {
-		return false
-	}
-	if callerID == mistake.UserID {
-		return true
-	}
-	if a.db == nil {
-		return false
-	}
-	var owner domain.User
-	if err := a.db.WithContext(c.Request.Context()).
-		Select("supabase_user_id").
-		First(&owner, "id = ?", mistake.UserID).Error; err != nil {
-		return false
-	}
-	return owner.SupabaseUserID != nil && *owner.SupabaseUserID == callerID
-}
-
-// mistakeActivityStatus resolves Mistake -> Event -> Activity. A missing row or
-// an unavailable database is treated as an unknown, non-public state.
-func (a *API) mistakeActivityStatus(c *gin.Context, eventID uuid.UUID) (domain.ActivityStatus, bool) {
-	if a.db == nil {
-		return "", false
-	}
-	ctx := c.Request.Context()
-	var event domain.Event
-	if err := a.db.WithContext(ctx).Select("activity_id").
-		First(&event, "id = ?", eventID).Error; err != nil {
-		return "", false
-	}
-	var activity domain.Activity
-	if err := a.db.WithContext(ctx).Select("status").
-		First(&activity, "id = ?", event.ActivityID).Error; err != nil {
-		return "", false
-	}
-	return activity.Status, true
-}
-
-// filterMistakeForCaller applies the §3.11.4 visibility rules to the legacy
-// Mistake read endpoints on a copy of the row: interacted_at is always
-// owner-only, and the latest correction stays private until the owning Activity
-// reaches the public in_review / done ("completed") phases. Hidden fields are
-// returned as null.
-func (a *API) filterMistakeForCaller(c *gin.Context, mistake *domain.Mistake) *domain.Mistake {
-	if mistake == nil {
-		return nil
-	}
-	filtered := *mistake
-	if a.isMistakeOwner(c, mistake) {
-		return &filtered
-	}
-	filtered.InteractedAt = nil
-	status, ok := a.mistakeActivityStatus(c, mistake.EventID)
-	if !ok || (status != domain.ActivityStatusInReview && status != domain.ActivityStatusDone &&
-		status != domain.ActivityStatus("completed")) {
-		filtered.LatestCorrectionText = nil
-		filtered.LatestCorrectionSource = domain.MistakeCorrectionSourceInitial
-	}
-	return &filtered
+// applyMistakeOmittedFields keeps the stored v1.2 fields on a legacy update:
+// the legacy routes reject explicit writes to them, so a full-row Save must
+// copy the locked row's values instead of blanking them.
+func applyMistakeOmittedFields(mistake *domain.Mistake, existing *domain.Mistake) {
+	mistake.Confidence = existing.Confidence
+	mistake.LatestCorrectionText = existing.LatestCorrectionText
+	mistake.LatestCorrectionSource = existing.LatestCorrectionSource
+	mistake.InteractedAt = existing.InteractedAt
 }
 
 // @Summary Get a mistake by ID
@@ -198,7 +143,7 @@ func (a *API) MistakeGetHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, a.filterMistakeForCaller(c, mistake))
+	c.JSON(http.StatusOK, toLegacyMistakeResponse(mistake))
 }
 
 // @Summary Create a mistake
@@ -219,25 +164,17 @@ func (a *API) MistakeCreateHandler(c *gin.Context) {
 		return
 	}
 
-	if _, ok := provided["confidence"]; ok {
-		if !validMistakeConfidence(mistake.Confidence) {
-			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
-				"confidence must be one of low, medium, high"))
-			return
-		}
-	} else {
-		mistake.Confidence = domain.MistakeConfidenceMedium
+	if err := rejectLegacyMistakeV12Fields(provided); err != nil {
+		writeError(c, err)
+		return
 	}
 
-	if _, ok := provided["latest_correction_source"]; ok {
-		if !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
-			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
-				"latest_correction_source must be one of initial, chatbot"))
-			return
-		}
-	} else {
-		mistake.LatestCorrectionSource = domain.MistakeCorrectionSourceInitial
-	}
+	// Legacy requests do not manage the spec §2.1 columns, so an omitted
+	// field keeps the schema default.
+	mistake.Confidence = domain.MistakeConfidenceMedium
+	mistake.LatestCorrectionSource = domain.MistakeCorrectionSourceInitial
+	mistake.LatestCorrectionText = nil
+	mistake.InteractedAt = nil
 
 	if err := a.mistakeRepo.Create(c.Request.Context(), mistake); err != nil {
 		if errors.Is(err, domain.ErrDuplicateEntry) {
@@ -248,7 +185,7 @@ func (a *API) MistakeCreateHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusCreated, mistake)
+	c.JSON(http.StatusCreated, toLegacyMistakeResponse(mistake))
 }
 
 // @Summary Update a mistake
@@ -280,7 +217,7 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if err := validateMistakeUpdateEnums(mistake, provided); err != nil {
+	if err := rejectLegacyMistakeV12Fields(provided); err != nil {
 		writeError(c, err)
 		return
 	}
@@ -293,7 +230,7 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 				return repository.MapGormError(err)
 			}
 
-			applyMistakeOmittedFields(mistake, provided, &existing)
+			applyMistakeOmittedFields(mistake, &existing)
 
 			mistake.ID = id
 			if err := tx.Omit(clause.Associations).Save(mistake).Error; err != nil {
@@ -326,7 +263,7 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 
 		// Spec §2.1 fields omitted by legacy clients keep their stored values:
 		// a full-row Save must not blank the enums or clear the latest correction.
-		applyMistakeOmittedFields(mistake, provided, existing)
+		applyMistakeOmittedFields(mistake, existing)
 
 		mistake.ID = id
 		if err := a.mistakeRepo.Update(c.Request.Context(), mistake); err != nil {
@@ -346,7 +283,7 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, updated)
+	c.JSON(http.StatusOK, toLegacyMistakeResponse(updated))
 }
 
 // @Summary Delete a mistake
@@ -416,12 +353,7 @@ func (a *API) MistakeGetByEventHandler(c *gin.Context) {
 		return
 	}
 
-	filtered := make([]*domain.Mistake, len(mistakes))
-	for i, mistake := range mistakes {
-		filtered[i] = a.filterMistakeForCaller(c, mistake)
-	}
-
-	c.JSON(http.StatusOK, filtered)
+	c.JSON(http.StatusOK, toLegacyMistakeResponses(mistakes))
 }
 
 // @Summary Get mistakes by user ID
@@ -448,10 +380,5 @@ func (a *API) MistakeGetByUserHandler(c *gin.Context) {
 		return
 	}
 
-	filtered := make([]*domain.Mistake, len(mistakes))
-	for i, mistake := range mistakes {
-		filtered[i] = a.filterMistakeForCaller(c, mistake)
-	}
-
-	c.JSON(http.StatusOK, filtered)
+	c.JSON(http.StatusOK, toLegacyMistakeResponses(mistakes))
 }
