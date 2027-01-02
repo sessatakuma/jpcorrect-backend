@@ -56,37 +56,49 @@ func reloadUser(t *testing.T, db *gorm.DB, id uuid.UUID) domain.User {
 	return user
 }
 
-// TestUserCreateRejectsSupabaseUserID pins spec §1.2 / §2.1: supabase_user_id
-// is the identity binding looked up from JWT.sub, and the legacy POST route
-// must not let a caller set it.
-func TestUserCreateRejectsSupabaseUserID(t *testing.T) {
+// TestUserCreateBindsSupabaseUserID pins the admin raw create contract (spec
+// §3.15): the route binds a whole domain.User, including the Supabase identity
+// mapping. The system-admin gate that keeps plain callers away from this route
+// is covered at the router level in admin_gate_test.go and
+// user_takeover_integration_test.go.
+func TestUserCreateBindsSupabaseUserID(t *testing.T) {
 	router, db := newUserBindingTestEnv(t)
 	ctx := context.Background()
 
+	sub := uuid.New()
 	email := "bind-post@example.com"
 	body := fmt.Sprintf(
-		`{"email":"%s","name":"Bind Post","supabase_user_id":"%s"}`,
-		email, uuid.NewString())
+		`{"email":"%s","name":"Bind Post","role":"staff","points":5,"supabase_user_id":"%s"}`,
+		email, sub.String())
 
 	rec := serveUserRequest(t, router, http.MethodPost, "/v1/users", body)
 
-	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-	env := decodeEnvelope(t, rec)
-	assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var created domain.User
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.NotEqual(t, uuid.Nil, created.ID)
+
+	stored := reloadUser(t, db, created.ID)
+	require.NotNil(t, stored.SupabaseUserID)
+	assert.Equal(t, sub, *stored.SupabaseUserID, "the raw create must persist the identity binding")
+	assert.Equal(t, domain.UserRoleStaff, stored.Role)
+	assert.Equal(t, 5, stored.Points)
 
 	var count int64
 	require.NoError(t, db.WithContext(ctx).Model(&domain.User{}).
 		Where("email = ?", email).Count(&count).Error)
-	assert.Zero(t, count, "a rejected create must not write a User row")
+	assert.Equal(t, int64(1), count)
 }
 
-// TestUserUpdateRejectsSupabaseUserID pins that PUT /v1/users/:id refuses any
-// non-nil supabase_user_id and leaves the stored binding untouched.
-func TestUserUpdateRejectsSupabaseUserID(t *testing.T) {
+// TestUserUpdateRebindsSupabaseUserID pins that PUT /v1/users/:id replaces the
+// identity mapping when the admin supplies supabase_user_id.
+func TestUserUpdateRebindsSupabaseUserID(t *testing.T) {
 	router, db := newUserBindingTestEnv(t)
 	ctx := context.Background()
 
 	original := uuid.New()
+	replacement := uuid.New()
 	bound := domain.User{
 		ID:             uuid.New(),
 		Email:          "bind-put@example.com",
@@ -95,32 +107,24 @@ func TestUserUpdateRejectsSupabaseUserID(t *testing.T) {
 	}
 	require.NoError(t, db.WithContext(ctx).Create(&bound).Error)
 
-	cases := []struct {
-		name string
-		sub  uuid.UUID
-	}{
-		{name: "different value", sub: uuid.New()},
-		{name: "same value", sub: original},
-	}
+	body := fmt.Sprintf(
+		`{"email":"%s","name":"Rebound","supabase_user_id":"%s"}`,
+		bound.Email, replacement.String())
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			body := fmt.Sprintf(
-				`{"email":"%s","name":"Attempted Update","supabase_user_id":"%s"}`,
-				bound.Email, tc.sub.String())
+	rec := serveUserRequest(t, router, http.MethodPut, "/v1/users/"+bound.ID.String(), body)
 
-			rec := serveUserRequest(t, router, http.MethodPut, "/v1/users/"+bound.ID.String(), body)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
-			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-			env := decodeEnvelope(t, rec)
-			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+	var updated domain.User
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	require.NotNil(t, updated.SupabaseUserID)
+	assert.Equal(t, replacement, *updated.SupabaseUserID)
+	assert.Equal(t, "Rebound", updated.Name)
 
-			stored := reloadUser(t, db, bound.ID)
-			require.NotNil(t, stored.SupabaseUserID)
-			assert.Equal(t, original, *stored.SupabaseUserID, "the existing binding must be preserved")
-			assert.Equal(t, "Originally Bound", stored.Name, "a rejected update must not write any field")
-		})
-	}
+	stored := reloadUser(t, db, bound.ID)
+	require.NotNil(t, stored.SupabaseUserID)
+	assert.Equal(t, replacement, *stored.SupabaseUserID, "the raw update must replace the existing binding")
+	assert.Equal(t, "Rebound", stored.Name)
 }
 
 // TestUserUpdatePreservesSupabaseUserIDWhenOmitted pins the full-row Save
