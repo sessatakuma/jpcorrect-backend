@@ -211,6 +211,8 @@ func peekPracticeEventActivityID(tx *gorm.DB, eventID uuid.UUID) (uuid.UUID, err
 	return event.ActivityID, nil
 }
 
+var errPracticeEventRebound = errors.New("practice event rebound to another activity")
+
 // applyPracticeMode enforces spec §2.1 / §2.2: Activity.mode is the source of
 // truth, so an omitted mode mirrors it on both POST and PUT and any explicit
 // mode that differs from it is rejected.
@@ -351,63 +353,79 @@ func (a *API) PracticeUpdateHandler(c *gin.Context) {
 	}
 
 	if a.db != nil {
-		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
-			// Lock order is Activity (FOR SHARE) then Event (FOR UPDATE), the
-			// same order any transaction that syncs Activity.mode and the
-			// practice Event.mode uses. Acquiring the Event first would deadlock
-			// with that sync transaction.
-			activityIDs := make([]uuid.UUID, 0, 2)
-			if practice.ActivityID != uuid.Nil {
-				activityIDs = append(activityIDs, practice.ActivityID)
-			}
-			peekedActivityID, err := peekPracticeEventActivityID(tx, id)
-			if err != nil {
-				return err
-			}
-			activityIDs = append(activityIDs, peekedActivityID)
+		const maxAttempts = 8
+		basePractice := *practice
+		var retryActivityID uuid.UUID
+		var err error
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			attemptPractice := basePractice
+			reboundActivityID := uuid.Nil
+			err = a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+				// Lock order is Activity (FOR SHARE) then Event (FOR UPDATE),
+				// the same order any transaction that syncs Activity.mode and
+				// the practice Event.mode uses. Acquiring the Event first
+				// would deadlock with that sync transaction.
+				activityIDs := make([]uuid.UUID, 0, 2)
+				if attemptPractice.ActivityID != uuid.Nil {
+					activityIDs = append(activityIDs, attemptPractice.ActivityID)
+				}
+				peekedActivityID := retryActivityID
+				if peekedActivityID == uuid.Nil {
+					var err error
+					peekedActivityID, err = peekPracticeEventActivityID(tx, id)
+					if err != nil {
+						return err
+					}
+				}
+				activityIDs = append(activityIDs, peekedActivityID)
 
-			activityModes, err := lockPracticeActivitiesForShare(tx, activityIDs...)
-			if err != nil {
-				return err
-			}
-
-			var existing domain.Event
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-				First(&existing, "id = ?", id).Error; err != nil {
-				return repository.MapGormError(err)
-			}
-
-			// The Event may have moved to another Activity between the peek
-			// and the Event lock; lock that Activity too before reading mode.
-			if _, locked := activityModes[existing.ActivityID]; !locked {
-				mode, err := lockPracticeActivityForShare(tx, existing.ActivityID)
+				activityModes, err := lockPracticeActivitiesForShare(tx, activityIDs...)
 				if err != nil {
 					return err
 				}
-				activityModes[existing.ActivityID] = mode
-			}
 
-			if err := applyPracticeInput(practice, provided, &existing); err != nil {
-				return err
-			}
-			activityMode, locked := activityModes[practice.ActivityID]
-			if !locked {
-				mode, err := lockPracticeActivityForShare(tx, practice.ActivityID)
-				if err != nil {
+				var existing domain.Event
+				if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+					First(&existing, "id = ?", id).Error; err != nil {
+					return repository.MapGormError(err)
+				}
+
+				// The Event may have moved to another Activity between the
+				// peek and the Event lock. Never lock that Activity while
+				// holding the Event lock: roll the transaction back and retry
+				// from the Activity lock with the freshly observed binding.
+				if _, locked := activityModes[existing.ActivityID]; !locked {
+					reboundActivityID = existing.ActivityID
+					return errPracticeEventRebound
+				}
+
+				if err := applyPracticeInput(&attemptPractice, provided, &existing); err != nil {
 					return err
 				}
-				activityMode = mode
-			}
-			if err := applyPracticeMode(practice, provided, activityMode); err != nil {
-				return err
-			}
+				activityMode, locked := activityModes[attemptPractice.ActivityID]
+				if !locked {
+					reboundActivityID = existing.ActivityID
+					return errPracticeEventRebound
+				}
+				if err := applyPracticeMode(&attemptPractice, provided, activityMode); err != nil {
+					return err
+				}
 
-			practice.ID = id
-			if err := tx.Omit(clause.Associations).Save(practice).Error; err != nil {
-				return repository.MapGormError(err)
+				attemptPractice.ID = id
+				if err := tx.Omit(clause.Associations).Save(&attemptPractice).Error; err != nil {
+					return repository.MapGormError(err)
+				}
+				return nil
+			})
+			if errors.Is(err, errPracticeEventRebound) {
+				retryActivityID = reboundActivityID
+				continue
 			}
-			return nil
-		})
+			break
+		}
+		if errors.Is(err, errPracticeEventRebound) {
+			err = domain.ErrInternal
+		}
 		if err != nil {
 			if errors.Is(err, domain.ErrNotFound) {
 				writeError(c, errorWithMessage(domain.ErrNotFound, "Practice not found"))

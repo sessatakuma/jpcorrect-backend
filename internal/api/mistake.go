@@ -86,6 +86,89 @@ func applyMistakeOmittedFields(mistake *domain.Mistake, provided map[string]json
 	}
 }
 
+// callerIDFromContext returns the UUID stored by AuthMiddleware or the debug
+// caller middleware. A missing or malformed value is treated as anonymous.
+func callerIDFromContext(c *gin.Context) (uuid.UUID, bool) {
+	value, ok := c.Get("userID")
+	if !ok {
+		return uuid.Nil, false
+	}
+	raw, ok := value.(string)
+	if !ok {
+		return uuid.Nil, false
+	}
+	id, err := uuid.Parse(raw)
+	if err != nil || id == uuid.Nil {
+		return uuid.Nil, false
+	}
+	return id, true
+}
+
+// isMistakeOwner reports whether the caller is the Mistake's user, accepting
+// either the legacy user id or that user's Supabase Auth id.
+func (a *API) isMistakeOwner(c *gin.Context, mistake *domain.Mistake) bool {
+	callerID, ok := callerIDFromContext(c)
+	if !ok || mistake == nil {
+		return false
+	}
+	if callerID == mistake.UserID {
+		return true
+	}
+	if a.db == nil {
+		return false
+	}
+	var owner domain.User
+	if err := a.db.WithContext(c.Request.Context()).
+		Select("supabase_user_id").
+		First(&owner, "id = ?", mistake.UserID).Error; err != nil {
+		return false
+	}
+	return owner.SupabaseUserID != nil && *owner.SupabaseUserID == callerID
+}
+
+// mistakeActivityStatus resolves Mistake -> Event -> Activity. A missing row or
+// an unavailable database is treated as an unknown, non-public state.
+func (a *API) mistakeActivityStatus(c *gin.Context, eventID uuid.UUID) (domain.ActivityStatus, bool) {
+	if a.db == nil {
+		return "", false
+	}
+	ctx := c.Request.Context()
+	var event domain.Event
+	if err := a.db.WithContext(ctx).Select("activity_id").
+		First(&event, "id = ?", eventID).Error; err != nil {
+		return "", false
+	}
+	var activity domain.Activity
+	if err := a.db.WithContext(ctx).Select("status").
+		First(&activity, "id = ?", event.ActivityID).Error; err != nil {
+		return "", false
+	}
+	return activity.Status, true
+}
+
+// filterMistakeForCaller applies the §3.11.4 visibility rules to the legacy
+// Mistake read endpoints on a copy of the row: interacted_at is always
+// owner-only, and the latest correction stays private until the owning Activity
+// reaches the public in_review / done ("completed") phases. Hidden fields are
+// returned as null.
+func (a *API) filterMistakeForCaller(c *gin.Context, mistake *domain.Mistake) *domain.Mistake {
+	if mistake == nil {
+		return nil
+	}
+	filtered := *mistake
+	if a.isMistakeOwner(c, mistake) {
+		return &filtered
+	}
+	filtered.InteractedAt = nil
+	status, ok := a.mistakeActivityStatus(c, mistake.EventID)
+	if !ok || (status != domain.ActivityStatusInReview && status != domain.ActivityStatusDone &&
+		status != domain.ActivityStatus("completed")) {
+		filtered.LatestCorrectionText = nil
+		filtered.LatestCorrectionSource = domain.MistakeCorrectionSourceInitial
+	}
+	return &filtered
+}
+
 // @Summary Get a mistake by ID
 // @Tags mistakes
 // @Accept json
@@ -115,7 +198,7 @@ func (a *API) MistakeGetHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, mistake)
+	c.JSON(http.StatusOK, a.filterMistakeForCaller(c, mistake))
 }
 
 // @Summary Create a mistake
@@ -333,7 +416,12 @@ func (a *API) MistakeGetByEventHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, mistakes)
+	filtered := make([]*domain.Mistake, len(mistakes))
+	for i, mistake := range mistakes {
+		filtered[i] = a.filterMistakeForCaller(c, mistake)
+	}
+
+	c.JSON(http.StatusOK, filtered)
 }
 
 // @Summary Get mistakes by user ID
@@ -360,5 +448,10 @@ func (a *API) MistakeGetByUserHandler(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, mistakes)
+	filtered := make([]*domain.Mistake, len(mistakes))
+	for i, mistake := range mistakes {
+		filtered[i] = a.filterMistakeForCaller(c, mistake)
+	}
+
+	c.JSON(http.StatusOK, filtered)
 }

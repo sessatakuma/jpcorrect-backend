@@ -943,3 +943,108 @@ func TestPracticeUpdateDoesNotDeadlockWithActivityAndEventSync(t *testing.T) {
 		"the Event mode must match the Activity mode after both writes")
 	assert.Equal(t, "concurrent update", storedEvent.Title)
 }
+
+// waitForBlockedEventLock waits until at least want sessions are active and
+// blocked on the Event row lock, so the test observes the Event lock queue
+// instead of relying on a fixed delay.
+func waitForBlockedEventLock(t *testing.T, db *gorm.DB, want int64, timeout time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		var count int64
+		err := db.WithContext(context.Background()).Raw(`
+			SELECT count(*)
+			FROM pg_stat_activity
+			WHERE state = 'active'
+			  AND wait_event_type = 'Lock'
+			  AND pid <> pg_backend_pid()
+			  AND query ILIKE '%"event"%'`).Scan(&count).Error
+		require.NoError(t, err)
+		if count >= want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected %d sessions waiting for the Event lock, got %d", want, count)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestPracticeUpdateRetriesWhenEventRebindsActivity pins the Activity -> Event
+// lock order across a rebind: the PUT peeks Activity A, another transaction
+// moves the Event to Activity B, and a sync transaction holds B while waiting
+// for the Event. The PUT must roll back and retry from the Activity lock rather
+// than lock B while holding the Event lock, which would deadlock.
+func TestPracticeUpdateRetriesWhenEventRebindsActivity(t *testing.T) {
+	router, db, activityA := newPracticeTestEnv(t)
+	activityB := newPracticeActivityWithMode(t, db, 2, domain.ActivityModeConversation)
+	event := newPracticeEvent(t, db, activityA, domain.EventKindPractice, "original")
+
+	// Hold the Event row and rebind it from A to B without committing yet, so
+	// the PUT's peek still observes the committed A.
+	rebindTx := db.WithContext(context.Background()).Begin()
+	require.NoError(t, rebindTx.Error)
+	rebindCommitted := false
+	defer func() {
+		if !rebindCommitted {
+			_ = rebindTx.Rollback().Error
+		}
+	}()
+	require.NoError(t, rebindTx.Exec(
+		"UPDATE event SET activity_id = ? WHERE id = ?", activityB, event.ID).Error)
+
+	body := `{"title":"rebound update","start_time":"2026-02-01T00:00:00Z"}`
+	done := startPracticeRequest(router, http.MethodPut,
+		"/v1/practices/"+event.ID.String(), body)
+
+	// The PUT has peeked A, locked A FOR SHARE, and is queued for Event.
+	waitForBlockedEventLock(t, db, 1, 5*time.Second)
+
+	// A sync transaction locks Activity B, then queues behind the PUT for the
+	// Event lock. If the PUT later tried to lock B while holding Event, the two
+	// transactions would deadlock.
+	syncTx := db.WithContext(context.Background()).Begin()
+	require.NoError(t, syncTx.Error)
+	syncCommitted := false
+	defer func() {
+		if !syncCommitted {
+			_ = syncTx.Rollback().Error
+		}
+	}()
+	require.NoError(t, syncTx.Model(&domain.Activity{}).Where("id = ?", activityB).
+		Update("mode", domain.ActivityModeConversation).Error)
+
+	syncDone := make(chan error, 1)
+	go func() {
+		err := syncTx.Model(&domain.Event{}).Where("id = ?", event.ID).
+			Update("mode", domain.EventModeConversation).Error
+		if err == nil {
+			err = syncTx.Commit().Error
+		}
+		syncDone <- err
+	}()
+	waitForBlockedEventLock(t, db, 2, 5*time.Second)
+
+	require.NoError(t, rebindTx.Commit().Error)
+	rebindCommitted = true
+
+	rec := awaitPracticeResponse(t, done, 10*time.Second)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	select {
+	case err := <-syncDone:
+		require.NoError(t, err, "the sync transaction must not deadlock with the PUT")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the sync transaction did not complete after releasing the Event lock")
+	}
+	syncCommitted = true
+
+	storedEvent := reloadPracticeEvent(t, db, event.ID)
+	storedB := reloadPracticeActivity(t, db, activityB)
+	assert.Equal(t, activityB, storedEvent.ActivityID)
+	assert.Equal(t, "rebound update", storedEvent.Title)
+	assert.Equal(t, domain.ActivityModeConversation, storedB.Mode)
+	assert.Equal(t, domain.EventMode(storedB.Mode), storedEvent.Mode,
+		"the Event mode must match its rebound Activity mode")
+}

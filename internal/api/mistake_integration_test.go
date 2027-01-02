@@ -29,16 +29,28 @@ func newMistakeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB) {
 	db := testutil.NewPostgresDB(t)
 	api := &API{db: db, mistakeRepo: repository.NewGormMistakeRepository(db)}
 	router := gin.New()
+	router.Use(debugCallerMiddleware())
 	router.POST("/v1/mistakes", api.MistakeCreateHandler)
+	router.GET("/v1/mistakes/:id", api.MistakeGetHandler)
 	router.PUT("/v1/mistakes/:id", api.MistakeUpdateHandler)
+	router.GET("/v1/mistakes/event/:event_id", api.MistakeGetByEventHandler)
+	router.GET("/v1/mistakes/user/:user_id", api.MistakeGetByUserHandler)
 	return router, db
 }
 
 func serveMistakeRequest(t *testing.T, router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
 	t.Helper()
+	return serveMistakeRequestAs(t, router, method, path, body, nil)
+}
+
+func serveMistakeRequestAs(t *testing.T, router *gin.Engine, method, path, body string, callerID *uuid.UUID) *httptest.ResponseRecorder {
+	t.Helper()
 
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
+	if callerID != nil {
+		req.Header.Set("X-Debug-User-ID", callerID.String())
+	}
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
 	return rec
@@ -310,4 +322,128 @@ func TestMistakeInterleavedUpdatesPreserveLatestCorrection(t *testing.T) {
 	assert.Equal(t, "second correction", *stored.LatestCorrectionText)
 	require.NotNil(t, stored.InteractedAt)
 	assert.True(t, interacted.Equal(*stored.InteractedAt))
+}
+
+func setMistakeActivityStatus(t *testing.T, db *gorm.DB, eventID uuid.UUID, status domain.ActivityStatus) uuid.UUID {
+	t.Helper()
+
+	var event domain.Event
+	require.NoError(t, db.WithContext(context.Background()).First(&event, "id = ?", eventID).Error)
+	require.NoError(t, db.WithContext(context.Background()).Model(&domain.Activity{}).
+		Where("id = ?", event.ActivityID).Update("status", status).Error)
+	return event.ActivityID
+}
+
+// TestMistakeGetVisibilityAcrossUsersAndStates pins spec §3.11.4 on the legacy
+// read endpoints: a non-owner never sees interacted_at, and the latest
+// correction stays hidden in in_feedback until the Activity reaches the public
+// in_review / done phases. Owners always see their own fields. The caller
+// identity is exercised through both the legacy user id and SupabaseUserID.
+func TestMistakeGetVisibilityAcrossUsersAndStates(t *testing.T) {
+	statuses := []struct {
+		name             string
+		status           domain.ActivityStatus
+		correctionPublic bool
+	}{
+		{name: "in_feedback", status: domain.ActivityStatusInFeedback},
+		{name: "in_review", status: domain.ActivityStatusInReview, correctionPublic: true},
+		{name: "done", status: domain.ActivityStatusDone, correctionPublic: true},
+	}
+
+	for _, sc := range statuses {
+		t.Run(sc.name, func(t *testing.T) {
+			router, db := newMistakeTestEnv(t)
+			mistake := newMistakeFixture(t, db)
+			setMistakeActivityStatus(t, db, mistake.EventID, sc.status)
+
+			ownerSupabaseID := uuid.New()
+			require.NoError(t, db.WithContext(context.Background()).
+				Model(&domain.User{}).Where("id = ?", mistake.UserID).
+				Update("supabase_user_id", ownerSupabaseID).Error)
+			otherID := uuid.New()
+
+			callers := []struct {
+				name   string
+				caller *uuid.UUID
+				owner  bool
+			}{
+				{name: "owner by user id", caller: &mistake.UserID, owner: true},
+				{name: "owner by supabase id", caller: &ownerSupabaseID, owner: true},
+				{name: "other user", caller: &otherID},
+				{name: "anonymous", caller: nil},
+			}
+			endpoints := []struct {
+				name  string
+				path  string
+				array bool
+			}{
+				{name: "by id", path: "/v1/mistakes/" + mistake.ID.String()},
+				{name: "by event", path: "/v1/mistakes/event/" + mistake.EventID.String(), array: true},
+				{name: "by user", path: "/v1/mistakes/user/" + mistake.UserID.String(), array: true},
+			}
+
+			for _, caller := range callers {
+				t.Run(caller.name, func(t *testing.T) {
+					for _, ep := range endpoints {
+						t.Run(ep.name, func(t *testing.T) {
+							rec := serveMistakeRequestAs(t, router, http.MethodGet, ep.path, "", caller.caller)
+							require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+							var got []domain.Mistake
+							if ep.array {
+								require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+								require.Len(t, got, 1)
+							} else {
+								var one domain.Mistake
+								require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &one))
+								got = []domain.Mistake{one}
+							}
+
+							gotMistake := got[0]
+							if caller.owner {
+								require.NotNil(t, gotMistake.InteractedAt, "owner must see interacted_at")
+								assert.True(t, mistake.InteractedAt.Equal(*gotMistake.InteractedAt))
+								require.NotNil(t, gotMistake.LatestCorrectionText, "owner must see latest correction")
+								assert.Equal(t, "chatbot correction", *gotMistake.LatestCorrectionText)
+								assert.Equal(t, domain.MistakeCorrectionSourceChatbot, gotMistake.LatestCorrectionSource)
+								return
+							}
+
+							assert.Nil(t, gotMistake.InteractedAt, "interacted_at must be owner-only")
+							if sc.correctionPublic {
+								require.NotNil(t, gotMistake.LatestCorrectionText,
+									"latest correction is public in %s", sc.name)
+								assert.Equal(t, "chatbot correction", *gotMistake.LatestCorrectionText)
+								assert.Equal(t, domain.MistakeCorrectionSourceChatbot, gotMistake.LatestCorrectionSource)
+							} else {
+								assert.Nil(t, gotMistake.LatestCorrectionText,
+									"latest correction must stay private in %s", sc.name)
+								assert.Equal(t, domain.MistakeCorrectionSourceInitial, gotMistake.LatestCorrectionSource)
+							}
+						})
+					}
+				})
+			}
+		})
+	}
+}
+
+// TestMistakeGetVisibilityFailsClosedForUnknownState pins that an unknown or
+// unreadable Activity state keeps the latest correction private for non-owners
+// while still hiding interacted_at.
+func TestMistakeGetVisibilityFailsClosedForUnknownState(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	mistake := newMistakeFixture(t, db)
+	setMistakeActivityStatus(t, db, mistake.EventID, domain.ActivityStatus("unknown_state"))
+	otherID := uuid.New()
+
+	rec := serveMistakeRequestAs(t, router, http.MethodGet,
+		"/v1/mistakes/"+mistake.ID.String(), "", &otherID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var got domain.Mistake
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Nil(t, got.InteractedAt)
+	assert.Nil(t, got.LatestCorrectionText)
+	assert.Equal(t, domain.MistakeCorrectionSourceInitial, got.LatestCorrectionSource)
 }

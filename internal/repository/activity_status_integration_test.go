@@ -38,6 +38,34 @@ func newActivity(guildID uuid.UUID, sequence int) *domain.Activity {
 	}
 }
 
+// waitForBlockedActivityUpdateLock waits until another session is blocked on
+// the Activity FOR UPDATE lock, proving TransitionStatus actually reached the
+// row lock instead of relying on a fixed delay.
+func waitForBlockedActivityUpdateLock(t *testing.T, db *gorm.DB, timeout time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		var count int64
+		err := db.WithContext(context.Background()).Raw(`
+			SELECT count(*)
+			FROM pg_stat_activity
+			WHERE state = 'active'
+			  AND wait_event_type = 'Lock'
+			  AND pid <> pg_backend_pid()
+			  AND query ILIKE '%"activity"%'
+			  AND query ILIKE '%FOR UPDATE%'`).Scan(&count).Error
+		require.NoError(t, err)
+		if count > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("TransitionStatus did not wait for the Activity FOR UPDATE lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestActivityStatusTransitionStampsAfterRowLock checks spec §2.2 row 30 and
 // §5.3: the status entry timestamp must come from the database clock only after
 // TransitionStatus has acquired the Activity row lock, not while another
@@ -70,16 +98,16 @@ func TestActivityStatusTransitionStampsAfterRowLock(t *testing.T) {
 		err   error
 	}
 	done := make(chan outcome, 1)
-	started := make(chan struct{})
 	go func() {
-		close(started)
 		moved, err := repo.TransitionStatus(ctx, activity.ID,
 			[]domain.ActivityStatus{domain.ActivityStatusPendingPractice},
 			domain.ActivityStatusInPractice)
 		done <- outcome{moved: moved, err: err}
 	}()
-	<-started
-	time.Sleep(250 * time.Millisecond)
+	waitForBlockedActivityUpdateLock(t, db, 5*time.Second)
+	// The wait is confirmed; keep the lock held briefly so the release
+	// timestamp is measurably later than the blocked query's start.
+	time.Sleep(50 * time.Millisecond)
 
 	var releaseTS time.Time
 	require.NoError(t, tx.Raw("SELECT clock_timestamp()").Row().Scan(&releaseTS))
