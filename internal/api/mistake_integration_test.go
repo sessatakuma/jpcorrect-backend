@@ -21,8 +21,8 @@ import (
 	"jpcorrect-backend/internal/testutil"
 )
 
-// newMistakeTestEnv wires the legacy mistake handlers to a real PostgreSQL
-// schema so the regression tests observe both HTTP responses and persisted rows.
+// newMistakeTestEnv wires the raw mistake handlers to a real PostgreSQL
+// schema so the tests observe both HTTP responses and persisted rows.
 func newMistakeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 
@@ -93,38 +93,7 @@ func reloadMistake(t *testing.T, db *gorm.DB, id uuid.UUID) domain.Mistake {
 	return mistake
 }
 
-// assertLegacyMistakeResponseOmitsV12 checks every JSON object in the response
-// (single object or array) for the four v1.2 columns that the legacy routes must
-// never expose.
-func assertLegacyMistakeResponseOmitsV12(t *testing.T, body []byte) {
-	t.Helper()
-
-	var decoded any
-	require.NoError(t, json.Unmarshal(body, &decoded))
-
-	checkObject := func(object map[string]any) {
-		for _, field := range legacyMistakeV12Fields {
-			_, present := object[field]
-			assert.False(t, present, "legacy mistake response must not contain %q: %s", field, body)
-		}
-	}
-
-	switch value := decoded.(type) {
-	case map[string]any:
-		checkObject(value)
-	case []any:
-		require.NotEmpty(t, value)
-		for _, item := range value {
-			object, ok := item.(map[string]any)
-			require.True(t, ok, "expected a JSON object in the mistake list")
-			checkObject(object)
-		}
-	default:
-		t.Fatalf("expected a JSON object or array, got %T", decoded)
-	}
-}
-
-func assertStoredV12FieldsEqual(t *testing.T, want, got domain.Mistake) {
+func assertMistakeV12FieldsEqual(t *testing.T, want, got domain.Mistake) {
 	t.Helper()
 
 	assert.Equal(t, want.Confidence, got.Confidence)
@@ -143,10 +112,9 @@ func assertStoredV12FieldsEqual(t *testing.T, want, got domain.Mistake) {
 	}
 }
 
-// TestMistakeUpdatePreservesNewFieldsWhenOmitted pins spec §2.1: a legacy
-// client that omits the v1.2 fields can still update the old columns, while
-// confidence, the latest correction and interacted_at keep their stored values.
-// The response itself stays on the pre-v1.2 contract.
+// TestMistakeUpdatePreservesNewFieldsWhenOmitted pins that a raw update that
+// omits the v1.2 columns still updates the old columns while confidence, the
+// latest correction and interacted_at keep their stored values.
 func TestMistakeUpdatePreservesNewFieldsWhenOmitted(t *testing.T) {
 	router, db := newMistakeTestEnv(t)
 	existing := newMistakeFixture(t, db)
@@ -157,9 +125,8 @@ func TestMistakeUpdatePreservesNewFieldsWhenOmitted(t *testing.T) {
 	rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-	assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-	var updated LegacyMistakeResponse
+	var updated domain.Mistake
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
 	assert.Equal(t, existing.ID, updated.ID)
 	assert.Equal(t, domain.MistakeTypeVocab, updated.Type)
@@ -171,72 +138,131 @@ func TestMistakeUpdatePreservesNewFieldsWhenOmitted(t *testing.T) {
 	assert.Equal(t, "c", *updated.Comment)
 	require.NotNil(t, updated.Note)
 	assert.Equal(t, "n", *updated.Note)
+	assertMistakeV12FieldsEqual(t, existing, updated)
 
 	stored := reloadMistake(t, db, existing.ID)
 	assert.Equal(t, domain.MistakeTypeVocab, stored.Type)
 	assert.Equal(t, "updated origin", stored.OriginText)
 	assert.Equal(t, "updated fixed", stored.FixedText)
-	assertStoredV12FieldsEqual(t, existing, stored)
+	assertMistakeV12FieldsEqual(t, existing, stored)
 }
 
-// TestMistakeLegacyRoutesRejectV12Fields pins that both legacy write routes
-// reject any explicit v1.2 field instead of letting it leak through the old
-// contract, while the stored row stays untouched.
-func TestMistakeLegacyRoutesRejectV12Fields(t *testing.T) {
+// TestMistakeUpdateWritesExplicitV12Fields pins that the raw admin update
+// writes explicit v1.2 columns and validates their enums.
+func TestMistakeUpdateWritesExplicitV12Fields(t *testing.T) {
 	router, db := newMistakeTestEnv(t)
 	existing := newMistakeFixture(t, db)
 
-	fieldValues := map[string]string{
-		"confidence":               `"low"`,
-		"latest_correction_text":   `"changed correction"`,
-		"latest_correction_source": `"chatbot"`,
-		"interacted_at":            `"2026-01-03T00:00:00Z"`,
+	newInteracted := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	latest := "admin corrected"
+	body := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"updated origin","fixed_text":"updated fixed","confidence":"low","latest_correction_text":"%s","latest_correction_source":"initial","interacted_at":"%s"}`,
+		existing.EventID, existing.UserID, latest, newInteracted.Format(time.RFC3339))
+	rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var updated domain.Mistake
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	want := domain.Mistake{
+		Confidence:             domain.MistakeConfidenceLow,
+		LatestCorrectionText:   &latest,
+		LatestCorrectionSource: domain.MistakeCorrectionSourceInitial,
+		InteractedAt:           &newInteracted,
+	}
+	assertMistakeV12FieldsEqual(t, want, updated)
+
+	stored := reloadMistake(t, db, existing.ID)
+	assert.Equal(t, "updated origin", stored.OriginText)
+	assert.Equal(t, "updated fixed", stored.FixedText)
+	assertMistakeV12FieldsEqual(t, want, stored)
+}
+
+// TestMistakeUpdateClearsNullableV12Fields pins that an explicit null on the
+// nullable v1.2 columns clears them while omitted enum columns keep the stored
+// values.
+func TestMistakeUpdateClearsNullableV12Fields(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	existing := newMistakeFixture(t, db)
+
+	body := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","origin_text":"cleared origin","fixed_text":"cleared fixed","latest_correction_text":null,"interacted_at":null}`,
+		existing.EventID, existing.UserID)
+	rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var updated domain.Mistake
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	assert.Nil(t, updated.LatestCorrectionText)
+	assert.Nil(t, updated.InteractedAt)
+	assert.Equal(t, existing.Confidence, updated.Confidence)
+	assert.Equal(t, existing.LatestCorrectionSource, updated.LatestCorrectionSource)
+
+	stored := reloadMistake(t, db, existing.ID)
+	assert.Equal(t, "cleared origin", stored.OriginText)
+	assert.Equal(t, "cleared fixed", stored.FixedText)
+	assert.Nil(t, stored.LatestCorrectionText)
+	assert.Nil(t, stored.InteractedAt)
+	assert.Equal(t, existing.Confidence, stored.Confidence)
+	assert.Equal(t, existing.LatestCorrectionSource, stored.LatestCorrectionSource)
+}
+
+// TestMistakeRoutesRejectInvalidV12Enums pins that both raw write routes reject
+// an explicit invalid confidence or latest_correction_source (including an
+// explicit null on the NOT NULL enums) without writing any field.
+func TestMistakeRoutesRejectInvalidV12Enums(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	existing := newMistakeFixture(t, db)
+
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{name: "confidence invalid", field: "confidence", value: `"extreme"`},
+		{name: "confidence null", field: "confidence", value: `null`},
+		{name: "confidence empty", field: "confidence", value: `""`},
+		{name: "source invalid", field: "latest_correction_source", value: `"manual"`},
+		{name: "source null", field: "latest_correction_source", value: `null`},
 	}
 
-	for field, literal := range fieldValues {
-		for _, variant := range []struct {
-			name  string
-			value string
-		}{
-			{name: "value", value: literal},
-			{name: "null", value: "null"},
-		} {
-			t.Run("PUT "+field+" "+variant.name, func(t *testing.T) {
-				body := fmt.Sprintf(
-					`{"event_id":"%s","user_id":"%s","origin_text":"changed origin","fixed_text":"changed fixed","%s":%s}`,
-					existing.EventID, existing.UserID, field, variant.value)
+	for _, tc := range cases {
+		t.Run("PUT "+tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(
+				`{"event_id":"%s","user_id":"%s","origin_text":"changed origin","fixed_text":"changed fixed","%s":%s}`,
+				existing.EventID, existing.UserID, tc.field, tc.value)
 
-				rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
+			rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
 
-				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-				env := decodeEnvelope(t, rec)
-				assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
 
-				stored := reloadMistake(t, db, existing.ID)
-				assert.Equal(t, existing.OriginText, stored.OriginText, "a rejected update must not write any field")
-				assert.Equal(t, existing.FixedText, stored.FixedText)
-				assertStoredV12FieldsEqual(t, existing, stored)
-			})
+			stored := reloadMistake(t, db, existing.ID)
+			assert.Equal(t, existing.OriginText, stored.OriginText, "a rejected update must not write any field")
+			assert.Equal(t, existing.FixedText, stored.FixedText)
+			assertMistakeV12FieldsEqual(t, existing, stored)
+		})
 
-			t.Run("POST "+field+" "+variant.name, func(t *testing.T) {
-				var before int64
-				require.NoError(t, db.WithContext(context.Background()).Model(&domain.Mistake{}).Count(&before).Error)
+		t.Run("POST "+tc.name, func(t *testing.T) {
+			var before int64
+			require.NoError(t, db.WithContext(context.Background()).Model(&domain.Mistake{}).Count(&before).Error)
 
-				body := fmt.Sprintf(
-					`{"event_id":"%s","user_id":"%s","origin_text":"new origin","fixed_text":"new fixed","%s":%s}`,
-					existing.EventID, existing.UserID, field, variant.value)
+			body := fmt.Sprintf(
+				`{"event_id":"%s","user_id":"%s","origin_text":"new origin","fixed_text":"new fixed","%s":%s}`,
+				existing.EventID, existing.UserID, tc.field, tc.value)
 
-				rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
+			rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
 
-				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-				env := decodeEnvelope(t, rec)
-				assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
 
-				var after int64
-				require.NoError(t, db.WithContext(context.Background()).Model(&domain.Mistake{}).Count(&after).Error)
-				assert.Equal(t, before, after, "a rejected create must not write a Mistake row")
-			})
-		}
+			var after int64
+			require.NoError(t, db.WithContext(context.Background()).Model(&domain.Mistake{}).Count(&after).Error)
+			assert.Equal(t, before, after, "a rejected create must not write a Mistake row")
+		})
 	}
 
 	t.Run("null body", func(t *testing.T) {
@@ -247,9 +273,8 @@ func TestMistakeLegacyRoutesRejectV12Fields(t *testing.T) {
 	})
 }
 
-// TestMistakeCreateDefaultsV12FieldsWhenOmitted pins that a legacy create that
-// omits the v1.2 columns uses the schema defaults and never echoes those
-// columns in its response.
+// TestMistakeCreateDefaultsV12FieldsWhenOmitted pins that a raw create that
+// omits the v1.2 columns uses the schema defaults and returns them.
 func TestMistakeCreateDefaultsV12FieldsWhenOmitted(t *testing.T) {
 	router, db := newMistakeTestEnv(t)
 	eventID, userID := newMistakeParents(t, db)
@@ -259,14 +284,17 @@ func TestMistakeCreateDefaultsV12FieldsWhenOmitted(t *testing.T) {
 	rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
 
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-	assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-	var created LegacyMistakeResponse
+	var created domain.Mistake
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
 	assert.Equal(t, eventID, created.EventID)
 	assert.Equal(t, userID, created.UserID)
 	assert.Equal(t, "o", created.OriginText)
 	assert.Equal(t, "f", created.FixedText)
+	assert.Equal(t, domain.MistakeConfidenceMedium, created.Confidence)
+	assert.Equal(t, domain.MistakeCorrectionSourceInitial, created.LatestCorrectionSource)
+	assert.Nil(t, created.LatestCorrectionText)
+	assert.Nil(t, created.InteractedAt)
 
 	stored := reloadMistake(t, db, created.ID)
 	assert.Equal(t, domain.MistakeConfidenceMedium, stored.Confidence)
@@ -275,11 +303,42 @@ func TestMistakeCreateDefaultsV12FieldsWhenOmitted(t *testing.T) {
 	assert.Nil(t, stored.InteractedAt)
 }
 
+// TestMistakeCreateWritesV12Fields pins that a raw admin create writes the
+// full domain.Mistake, including the four v1.2 columns, and echoes them.
+func TestMistakeCreateWritesV12Fields(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	eventID, userID := newMistakeParents(t, db)
+
+	latest := "created correction"
+	interactedAt := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	body := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"created origin","fixed_text":"created fixed","confidence":"high","latest_correction_text":"%s","latest_correction_source":"chatbot","interacted_at":"%s"}`,
+		eventID, userID, latest, interactedAt.Format(time.RFC3339))
+	rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
+
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var created domain.Mistake
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	want := domain.Mistake{
+		Confidence:             domain.MistakeConfidenceHigh,
+		LatestCorrectionText:   &latest,
+		LatestCorrectionSource: domain.MistakeCorrectionSourceChatbot,
+		InteractedAt:           &interactedAt,
+	}
+	assertMistakeV12FieldsEqual(t, want, created)
+
+	stored := reloadMistake(t, db, created.ID)
+	assert.Equal(t, "created origin", stored.OriginText)
+	assert.Equal(t, "created fixed", stored.FixedText)
+	assertMistakeV12FieldsEqual(t, want, stored)
+}
+
 // TestMistakeInterleavedUpdatesPreserveV12Fields is the lost-update regression
-// for legacy PUTs: the first PUT blocks reading its body (before it opens the
-// transaction), the second PUT commits legacy-column changes, then the first
-// finishes from the locked row. Both responses stay on the legacy contract and
-// the stored v1.2 columns are never cleared or overwritten.
+// for raw PUTs: the first PUT blocks reading its body (before it opens the
+// transaction), the second PUT commits v1.2 changes, then the first finishes
+// from the locked row. The omitted v1.2 columns are never cleared or
+// overwritten by the first request.
 func TestMistakeInterleavedUpdatesPreserveV12Fields(t *testing.T) {
 	router, db := newMistakeTestEnv(t)
 	existing := newMistakeFixture(t, db)
@@ -303,12 +362,23 @@ func TestMistakeInterleavedUpdatesPreserveV12Fields(t *testing.T) {
 		t.Fatal("first PUT did not start reading its body")
 	}
 
+	secondLatest := "second correction"
+	secondInteracted := time.Date(2026, 4, 5, 6, 7, 8, 0, time.UTC)
 	secondBody := fmt.Sprintf(
-		`{"event_id":"%s","user_id":"%s","type":"grammar","origin_text":"second origin","fixed_text":"second fixed"}`,
-		existing.EventID, existing.UserID)
+		`{"event_id":"%s","user_id":"%s","type":"grammar","origin_text":"second origin","fixed_text":"second fixed","confidence":"low","latest_correction_text":"%s","latest_correction_source":"initial","interacted_at":"%s"}`,
+		existing.EventID, existing.UserID, secondLatest, secondInteracted.Format(time.RFC3339))
 	secondRec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), secondBody)
 	require.Equal(t, http.StatusOK, secondRec.Code, secondRec.Body.String())
-	assertLegacyMistakeResponseOmitsV12(t, secondRec.Body.Bytes())
+
+	wantLevel := domain.Mistake{
+		Confidence:             domain.MistakeConfidenceLow,
+		LatestCorrectionText:   &secondLatest,
+		LatestCorrectionSource: domain.MistakeCorrectionSourceInitial,
+		InteractedAt:           &secondInteracted,
+	}
+	var secondUpdated domain.Mistake
+	require.NoError(t, json.Unmarshal(secondRec.Body.Bytes(), &secondUpdated))
+	assertMistakeV12FieldsEqual(t, wantLevel, secondUpdated)
 
 	close(blocked.release)
 	var firstRec *httptest.ResponseRecorder
@@ -318,32 +388,40 @@ func TestMistakeInterleavedUpdatesPreserveV12Fields(t *testing.T) {
 		t.Fatal("first PUT did not complete after releasing its body")
 	}
 	require.Equal(t, http.StatusOK, firstRec.Code, firstRec.Body.String())
-	assertLegacyMistakeResponseOmitsV12(t, firstRec.Body.Bytes())
+
+	var firstUpdated domain.Mistake
+	require.NoError(t, json.Unmarshal(firstRec.Body.Bytes(), &firstUpdated))
+	assertMistakeV12FieldsEqual(t, wantLevel, firstUpdated)
 
 	stored := reloadMistake(t, db, existing.ID)
 	assert.Equal(t, domain.MistakeTypeVocab, stored.Type, "the first request's own fields must be applied")
 	assert.Equal(t, "first origin", stored.OriginText)
 	assert.Equal(t, "first fixed", stored.FixedText)
-	assertStoredV12FieldsEqual(t, existing, stored)
+	assertMistakeV12FieldsEqual(t, wantLevel, stored)
 }
 
-// TestLegacyMistakeRoutesOmitV12Fields pins that all five legacy `/v1/mistakes`
-// endpoints return the pre-v1.2 JSON shape, whether the payload is a single
-// object, a list, a create response or an update response.
-func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
-	legacyKeys := []string{
+// TestMistakeRoutesExposeV12Fields pins that all raw `/v1/mistakes` read routes
+// return the complete domain.Mistake shape, including the four v1.2 columns.
+func TestMistakeRoutesExposeV12Fields(t *testing.T) {
+	expectedKeys := []string{
 		"mistake_id", "event_id", "user_id", "type", "origin_text", "fixed_text",
 		"start_offset_sec", "end_offset_sec", "comment", "note", "created_at", "updated_at",
+		"confidence", "latest_correction_text", "latest_correction_source", "interacted_at",
 	}
 
-	assertLegacyKeys := func(t *testing.T, body []byte) {
+	assertDomainMistake := func(t *testing.T, body []byte, want domain.Mistake) {
 		t.Helper()
+
 		var object map[string]json.RawMessage
 		require.NoError(t, json.Unmarshal(body, &object))
-		for _, key := range legacyKeys {
+		for _, key := range expectedKeys {
 			_, ok := object[key]
-			assert.True(t, ok, "legacy response is missing %q: %s", key, body)
+			assert.True(t, ok, "mistake response is missing %q: %s", key, body)
 		}
+
+		var got domain.Mistake
+		require.NoError(t, json.Unmarshal(body, &got))
+		assertMistakeV12FieldsEqual(t, want, got)
 	}
 
 	t.Run("get by id", func(t *testing.T) {
@@ -352,8 +430,7 @@ func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
 
 		rec := serveMistakeRequest(t, router, http.MethodGet, "/v1/mistakes/"+mistake.ID.String(), "")
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
-		assertLegacyKeys(t, rec.Body.Bytes())
+		assertDomainMistake(t, rec.Body.Bytes(), mistake)
 	})
 
 	t.Run("get by event", func(t *testing.T) {
@@ -363,13 +440,13 @@ func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
 		rec := serveMistakeRequest(t, router, http.MethodGet,
 			"/v1/mistakes/event/"+mistake.EventID.String(), "")
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-		var list []LegacyMistakeResponse
+		var list []domain.Mistake
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
 		require.Len(t, list, 1)
 		assert.Equal(t, mistake.ID, list[0].ID)
 		assert.Equal(t, "original origin", list[0].OriginText)
+		assertMistakeV12FieldsEqual(t, mistake, list[0])
 	})
 
 	t.Run("get by user", func(t *testing.T) {
@@ -379,37 +456,11 @@ func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
 		rec := serveMistakeRequest(t, router, http.MethodGet,
 			"/v1/mistakes/user/"+mistake.UserID.String(), "")
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-		var list []LegacyMistakeResponse
+		var list []domain.Mistake
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
 		require.Len(t, list, 1)
 		assert.Equal(t, mistake.ID, list[0].ID)
-	})
-
-	t.Run("post", func(t *testing.T) {
-		router, db := newMistakeTestEnv(t)
-		eventID, userID := newMistakeParents(t, db)
-
-		body := fmt.Sprintf(
-			`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"created origin","fixed_text":"created fixed"}`,
-			eventID, userID)
-		rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
-		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
-		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
-		assertLegacyKeys(t, rec.Body.Bytes())
-	})
-
-	t.Run("put", func(t *testing.T) {
-		router, db := newMistakeTestEnv(t)
-		mistake := newMistakeFixture(t, db)
-
-		body := fmt.Sprintf(
-			`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"updated origin","fixed_text":"updated fixed"}`,
-			mistake.EventID, mistake.UserID)
-		rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+mistake.ID.String(), body)
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
-		assertLegacyKeys(t, rec.Body.Bytes())
+		assertMistakeV12FieldsEqual(t, mistake, list[0])
 	})
 }

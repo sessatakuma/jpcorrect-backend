@@ -168,60 +168,6 @@ definitions:
           type: object
         type: array
     type: object
-  internal_api.LegacyMistakeRequest:
-    properties:
-      comment:
-        type: string
-      created_at:
-        type: string
-      end_offset_sec:
-        type: number
-      event_id:
-        type: string
-      fixed_text:
-        type: string
-      mistake_id:
-        type: string
-      note:
-        type: string
-      origin_text:
-        type: string
-      start_offset_sec:
-        type: number
-      type:
-        $ref: '#/definitions/jpcorrect-backend_internal_domain.MistakeType'
-      updated_at:
-        type: string
-      user_id:
-        type: string
-    type: object
-  internal_api.LegacyMistakeResponse:
-    properties:
-      comment:
-        type: string
-      created_at:
-        type: string
-      end_offset_sec:
-        type: number
-      event_id:
-        type: string
-      fixed_text:
-        type: string
-      mistake_id:
-        type: string
-      note:
-        type: string
-      origin_text:
-        type: string
-      start_offset_sec:
-        type: number
-      type:
-        $ref: '#/definitions/jpcorrect-backend_internal_domain.MistakeType'
-      updated_at:
-        type: string
-      user_id:
-        type: string
-    type: object
   internal_api.MarkAccentRequest:
     properties:
       render_english_furigana:
@@ -612,6 +558,61 @@ definitions:
           31536000 (Appendix E row 28).
         type: integer
     type: object
+  jpcorrect-backend_internal_domain.Mistake:
+    properties:
+      comment:
+        type: string
+      confidence:
+        allOf:
+        - $ref: '#/definitions/jpcorrect-backend_internal_domain.MistakeConfidence'
+        description: v1.2 additions (spec §2.1).
+      created_at:
+        type: string
+      end_offset_sec:
+        type: number
+      event_id:
+        type: string
+      fixed_text:
+        type: string
+      interacted_at:
+        type: string
+      latest_correction_source:
+        $ref: '#/definitions/jpcorrect-backend_internal_domain.MistakeCorrectionSource'
+      latest_correction_text:
+        type: string
+      mistake_id:
+        type: string
+      note:
+        type: string
+      origin_text:
+        type: string
+      start_offset_sec:
+        type: number
+      type:
+        $ref: '#/definitions/jpcorrect-backend_internal_domain.MistakeType'
+      updated_at:
+        type: string
+      user_id:
+        type: string
+    type: object
+  jpcorrect-backend_internal_domain.MistakeConfidence:
+    enum:
+    - low
+    - medium
+    - high
+    type: string
+    x-enum-varnames:
+    - MistakeConfidenceLow
+    - MistakeConfidenceMedium
+    - MistakeConfidenceHigh
+  jpcorrect-backend_internal_domain.MistakeCorrectionSource:
+    enum:
+    - initial
+    - chatbot
+    type: string
+    x-enum-varnames:
+    - MistakeCorrectionSourceInitial
+    - MistakeCorrectionSourceChatbot
   jpcorrect-backend_internal_domain.MistakeType:
     enum:
     - grammar
@@ -767,6 +768,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "409":
           description: Conflict
           schema:
@@ -797,6 +806,14 @@ paths:
           description: No Content
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -836,6 +853,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -873,6 +898,14 @@ paths:
             $ref: '#/definitions/jpcorrect-backend_internal_domain.EventAttendee'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -915,6 +948,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -945,6 +986,14 @@ paths:
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
@@ -978,6 +1027,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "409":
           description: Conflict
           schema:
@@ -1008,6 +1065,14 @@ paths:
           description: No Content
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1047,6 +1112,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -1084,6 +1157,14 @@ paths:
             $ref: '#/definitions/jpcorrect-backend_internal_domain.GuildAttendee'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1126,6 +1207,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -1156,6 +1245,14 @@ paths:
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
@@ -1223,6 +1320,14 @@ paths:
           description: No Content
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1533,16 +1638,24 @@ paths:
         name: mistake
         required: true
         schema:
-          $ref: '#/definitions/internal_api.LegacyMistakeRequest'
+          $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
       produces:
       - application/json
       responses:
         "201":
           description: Created
           schema:
-            $ref: '#/definitions/internal_api.LegacyMistakeResponse'
+            $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "409":
@@ -1577,6 +1690,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -1609,9 +1730,17 @@ paths:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/internal_api.LegacyMistakeResponse'
+            $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1641,16 +1770,24 @@ paths:
         name: mistake
         required: true
         schema:
-          $ref: '#/definitions/internal_api.LegacyMistakeRequest'
+          $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
       produces:
       - application/json
       responses:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/internal_api.LegacyMistakeResponse'
+            $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1687,10 +1824,18 @@ paths:
           description: OK
           schema:
             items:
-              $ref: '#/definitions/internal_api.LegacyMistakeResponse'
+              $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
@@ -1719,10 +1864,18 @@ paths:
           description: OK
           schema:
             items:
-              $ref: '#/definitions/internal_api.LegacyMistakeResponse'
+              $ref: '#/definitions/jpcorrect-backend_internal_domain.Mistake'
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
@@ -1738,6 +1891,9 @@ paths:
     post:
       consumes:
       - application/json
+      description: Raw admin management of the deprecated /v1/practices routes (§3.4.3).
+        event.activity_id and event.kind are NOT NULL, so a body that omits either
+        one is rejected with 400 INVALID_REQUEST (Appendix E row 40).
       parameters:
       - description: Practice data
         in: body
@@ -1754,6 +1910,14 @@ paths:
             $ref: '#/definitions/jpcorrect-backend_internal_domain.Event'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "409":
@@ -1786,6 +1950,14 @@ paths:
           description: No Content
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1823,6 +1995,14 @@ paths:
             $ref: '#/definitions/jpcorrect-backend_internal_domain.Event'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -1864,6 +2044,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -1902,6 +2090,14 @@ paths:
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
@@ -1967,6 +2163,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "409":
           description: Conflict
           schema:
@@ -1997,6 +2201,14 @@ paths:
           description: No Content
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -2036,6 +2248,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
           description: Not Found
           schema:
@@ -2073,6 +2293,14 @@ paths:
             $ref: '#/definitions/jpcorrect-backend_internal_domain.Transcript'
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "404":
@@ -2115,6 +2343,14 @@ paths:
           description: Bad Request
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
           description: Internal Server Error
           schema:
@@ -2145,6 +2381,14 @@ paths:
             type: array
         "400":
           description: Bad Request
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_api.ErrorResponse'
+        "403":
+          description: Forbidden
           schema:
             $ref: '#/definitions/internal_api.ErrorResponse'
         "500":
