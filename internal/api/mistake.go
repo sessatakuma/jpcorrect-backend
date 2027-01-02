@@ -16,13 +16,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// legacyMistakeResponse keeps the pre-v1.2 Mistake JSON contract. The legacy
+// LegacyMistakeResponse keeps the pre-v1.2 Mistake JSON contract. The legacy
 // raw CRUD routes predate spec §2.1, so they must not expose (or accept) the
 // four new columns confidence, latest_correction_text,
 // latest_correction_source and interacted_at; issue #78 owns the admin gateway
 // and #100 owns the §3.11.4 visibility rules. Field names match the fields
 // that already existed on main before this branch.
-type legacyMistakeResponse struct {
+type LegacyMistakeResponse struct {
 	ID             uuid.UUID          `json:"mistake_id"`
 	EventID        uuid.UUID          `json:"event_id"`
 	UserID         uuid.UUID          `json:"user_id"`
@@ -37,8 +37,27 @@ type legacyMistakeResponse struct {
 	UpdatedAt      time.Time          `json:"updated_at"`
 }
 
-func toLegacyMistakeResponse(mistake *domain.Mistake) legacyMistakeResponse {
-	return legacyMistakeResponse{
+// LegacyMistakeRequest is the Swagger schema for the request body accepted by
+// the legacy write routes. Decoding still goes through domain.Mistake so the
+// handlers can reject explicit writes to the v1.2 columns; this DTO only
+// documents the pre-v1.2 fields that are actually accepted.
+type LegacyMistakeRequest struct {
+	ID             uuid.UUID          `json:"mistake_id"`
+	EventID        uuid.UUID          `json:"event_id"`
+	UserID         uuid.UUID          `json:"user_id"`
+	Type           domain.MistakeType `json:"type"`
+	OriginText     string             `json:"origin_text"`
+	FixedText      string             `json:"fixed_text"`
+	StartOffsetSec float64            `json:"start_offset_sec"`
+	EndOffsetSec   float64            `json:"end_offset_sec"`
+	Comment        *string            `json:"comment"`
+	Note           *string            `json:"note"`
+	CreatedAt      time.Time          `json:"created_at"`
+	UpdatedAt      time.Time          `json:"updated_at"`
+}
+
+func toLegacyMistakeResponse(mistake *domain.Mistake) LegacyMistakeResponse {
+	return LegacyMistakeResponse{
 		ID:             mistake.ID,
 		EventID:        mistake.EventID,
 		UserID:         mistake.UserID,
@@ -54,8 +73,8 @@ func toLegacyMistakeResponse(mistake *domain.Mistake) legacyMistakeResponse {
 	}
 }
 
-func toLegacyMistakeResponses(mistakes []*domain.Mistake) []legacyMistakeResponse {
-	out := make([]legacyMistakeResponse, len(mistakes))
+func toLegacyMistakeResponses(mistakes []*domain.Mistake) []LegacyMistakeResponse {
+	out := make([]LegacyMistakeResponse, len(mistakes))
 	for i, mistake := range mistakes {
 		out[i] = toLegacyMistakeResponse(mistake)
 	}
@@ -119,7 +138,7 @@ func applyMistakeOmittedFields(mistake *domain.Mistake, existing *domain.Mistake
 // @Accept json
 // @Produce json
 // @Param id path string true "Mistake ID"
-// @Success 200 {object} domain.Mistake
+// @Success 200 {object} api.LegacyMistakeResponse
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
@@ -150,8 +169,8 @@ func (a *API) MistakeGetHandler(c *gin.Context) {
 // @Tags mistakes
 // @Accept json
 // @Produce json
-// @Param mistake body domain.Mistake true "Mistake data"
-// @Success 201 {object} domain.Mistake
+// @Param mistake body api.LegacyMistakeRequest true "Mistake data"
+// @Success 201 {object} api.LegacyMistakeResponse
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 409 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
@@ -193,8 +212,8 @@ func (a *API) MistakeCreateHandler(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param id path string true "Mistake ID"
-// @Param mistake body domain.Mistake true "Mistake data"
-// @Success 200 {object} domain.Mistake
+// @Param mistake body api.LegacyMistakeRequest true "Mistake data"
+// @Success 200 {object} api.LegacyMistakeResponse
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 404 {object} api.ErrorResponse
 // @Failure 409 {object} api.ErrorResponse
@@ -334,7 +353,7 @@ func (a *API) MistakeDeleteHandler(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param event_id path string true "Event ID"
-// @Success 200 {array} domain.Mistake
+// @Success 200 {array} api.LegacyMistakeResponse
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
 // @Security BearerAuth
@@ -361,7 +380,7 @@ func (a *API) MistakeGetByEventHandler(c *gin.Context) {
 // @Accept json
 // @Produce json
 // @Param user_id path string true "User ID"
-// @Success 200 {array} domain.Mistake
+// @Success 200 {array} api.LegacyMistakeResponse
 // @Failure 400 {object} api.ErrorResponse
 // @Failure 500 {object} api.ErrorResponse
 // @Security BearerAuth

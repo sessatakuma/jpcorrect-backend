@@ -159,7 +159,7 @@ func TestMistakeUpdatePreservesNewFieldsWhenOmitted(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-	var updated legacyMistakeResponse
+	var updated LegacyMistakeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
 	assert.Equal(t, existing.ID, updated.ID)
 	assert.Equal(t, domain.MistakeTypeVocab, updated.Type)
@@ -261,7 +261,7 @@ func TestMistakeCreateDefaultsV12FieldsWhenOmitted(t *testing.T) {
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-	var created legacyMistakeResponse
+	var created LegacyMistakeResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
 	assert.Equal(t, eventID, created.EventID)
 	assert.Equal(t, userID, created.UserID)
@@ -365,7 +365,7 @@ func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-		var list []legacyMistakeResponse
+		var list []LegacyMistakeResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
 		require.Len(t, list, 1)
 		assert.Equal(t, mistake.ID, list[0].ID)
@@ -381,7 +381,7 @@ func TestLegacyMistakeRoutesOmitV12Fields(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assertLegacyMistakeResponseOmitsV12(t, rec.Body.Bytes())
 
-		var list []legacyMistakeResponse
+		var list []LegacyMistakeResponse
 		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &list))
 		require.Len(t, list, 1)
 		assert.Equal(t, mistake.ID, list[0].ID)
