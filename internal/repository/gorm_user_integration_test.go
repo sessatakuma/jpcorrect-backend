@@ -132,6 +132,65 @@ func TestCreateIfAbsentBySupabaseUserIDConcurrent(t *testing.T) {
 	assert.Equal(t, sub, *stored.SupabaseUserID)
 }
 
+// TestCreateIfAbsentBySupabaseUserIDConcurrentSameEmail is the email-index
+// counterexample to the arbiter-only ON CONFLICT: every concurrent first login
+// uses the same sub and the same email, so PostgreSQL can report the duplicate
+// from the email unique index instead of supabase_user_id. The insert must
+// still be idempotent: every call succeeds and exactly one row survives.
+func TestCreateIfAbsentBySupabaseUserIDConcurrentSameEmail(t *testing.T) {
+	db := testutil.NewPostgresDB(t)
+
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(4)
+
+	repo := NewGormUserRepository(db)
+	ctx := context.Background()
+
+	// Repeat with fresh accounts so the racing index check is exercised across
+	// several independent first-login bursts.
+	for round := range 5 {
+		sub := uuid.New()
+		email := uuid.NewString() + "@example.com"
+
+		const calls = 20
+		start := make(chan struct{})
+		results := make(chan error, calls)
+		var ready sync.WaitGroup
+		ready.Add(calls)
+
+		for range calls {
+			go func() {
+				ready.Done()
+				<-start
+				candidate := domain.User{
+					ID:             uuid.New(),
+					Email:          email,
+					SupabaseUserID: &sub,
+				}
+				results <- repo.CreateIfAbsentBySupabaseUserID(ctx, &candidate)
+			}()
+		}
+
+		ready.Wait()
+		close(start)
+
+		for range calls {
+			require.NoError(t, <-results, "round %d: a concurrent same-email init must be idempotent", round)
+		}
+
+		assert.Equal(t, int64(1), countRows(t, db, &domain.User{}, "supabase_user_id = ?", sub),
+			"round %d: concurrent inserts must leave exactly one row", round)
+		assert.Equal(t, int64(1), countRows(t, db, &domain.User{}, "email = ?", email),
+			"round %d: the shared email belongs to that single row", round)
+
+		stored, err := repo.GetBySupabaseUserID(ctx, sub)
+		require.NoError(t, err, "round %d", round)
+		assert.Equal(t, sub, *stored.SupabaseUserID)
+		assert.Equal(t, email, stored.Email)
+	}
+}
+
 // TestGetBySupabaseUserIDSkipsSoftDeleted documents the interaction the handler
 // relies on: a soft-deleted account is invisible to the lookup, yet its unique
 // supabase_user_id still blocks a replacement insert.

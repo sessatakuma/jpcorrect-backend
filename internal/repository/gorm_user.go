@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 
 	"github.com/google/uuid"
 	"gorm.io/gorm"
@@ -46,22 +47,34 @@ func (r *gormUserRepository) GetBySupabaseUserID(ctx context.Context, supabaseUs
 	return &user, nil
 }
 
-// CreateIfAbsentBySupabaseUserID is the §6.3 idempotent insert: one
-// `INSERT … ON CONFLICT (supabase_user_id) DO NOTHING`. Only a conflict on
-// supabase_user_id is ignored; a concurrent request for the same sub blocks on
-// the unique index and then writes nothing, so every caller reads the same row
-// afterwards. Any other unique violation (e.g. the email index) still fails and
-// reaches the caller as domain.ErrDuplicateEntry.
+// CreateIfAbsentBySupabaseUserID leaves an existing account unchanged (§6.3).
 func (r *gormUserRepository) CreateIfAbsentBySupabaseUserID(ctx context.Context, user *domain.User) error {
 	if user.ID == uuid.Nil {
 		user.ID = uuid.New()
 	}
-	return MapGormError(r.db.WithContext(ctx).
+
+	err := MapGormError(r.db.WithContext(ctx).
 		Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "supabase_user_id"}},
 			DoNothing: true,
 		}).
 		Create(user).Error)
+	if !errors.Is(err, domain.ErrDuplicateEntry) || user.SupabaseUserID == nil {
+		return err
+	}
+
+	// Two concurrent first logins can collide on the email index before
+	// PostgreSQL reports a conflict on supabase_user_id. Treat the insert
+	// as a retry only if the same subject already owns a row. A soft-deleted
+	// row still owns its subject and stays hidden from the handler's lookup.
+	var existing domain.User
+	lookup := r.db.WithContext(ctx).Unscoped().Select("id").
+		Where("supabase_user_id = ?", *user.SupabaseUserID).
+		Take(&existing).Error
+	if errors.Is(lookup, gorm.ErrRecordNotFound) {
+		return err
+	}
+	return MapGormError(lookup)
 }
 
 func (r *gormUserRepository) Create(ctx context.Context, user *domain.User) error {

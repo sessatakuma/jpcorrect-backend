@@ -34,7 +34,7 @@ type Topic struct {
 	ID          uuid.UUID       `gorm:"type:uuid;primaryKey" json:"id"`
 	Kind        TopicKind       `gorm:"not null" json:"kind"`
 	TitleJP     string          `gorm:"type:text;not null" json:"title_jp"`
-	Difficulty  TopicDifficulty `gorm:"default:medium" json:"difficulty"`
+	Difficulty  TopicDifficulty `gorm:"not null;default:medium" json:"difficulty"`
 	HintVocab   datatypes.JSON  `gorm:"type:jsonb" json:"hint_vocab"`
 	HintGrammar datatypes.JSON  `gorm:"type:jsonb" json:"hint_grammar"`
 	CreatedAt   time.Time       `json:"created_at"`

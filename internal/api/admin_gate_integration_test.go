@@ -281,12 +281,19 @@ func TestSystemAdminRoutesAdmitAdmins(t *testing.T) {
 	authorization := f.token(t, f.admin)
 
 	// A fresh UUID addresses no row, so a create answers on its malformed body
-	// (400), a single-resource read/update/delete on the missing row (404), and
-	// a by-event/by-user/by-guild list on an empty array (200).
+	// (400), a single-resource read/delete on the missing row (404), a raw
+	// update whose handler decodes before looking up the row on its malformed
+	// body (400), a raw update that looks up first on the missing row (404),
+	// and a by-event/by-user/by-guild list on an empty array (200).
 	byParamSegment := func(pattern string) bool {
 		return strings.Contains(pattern, "/event/") ||
 			strings.Contains(pattern, "/user/") ||
 			strings.Contains(pattern, "/guild/")
+	}
+	decodesBodyBeforeLookup := map[string]bool{
+		"PUT /v1/users/:id":     true,
+		"PUT /v1/practices/:id": true,
+		"PUT /v1/mistakes/:id":  true,
 	}
 
 	for _, mode := range []string{gin.DebugMode, gin.ReleaseMode} {
@@ -301,6 +308,8 @@ func TestSystemAdminRoutesAdmitAdmins(t *testing.T) {
 
 					switch {
 					case method == http.MethodPost:
+						assertEnvelopeCode(t, rec, http.StatusBadRequest, "INVALID_REQUEST")
+					case decodesBodyBeforeLookup[key]:
 						assertEnvelopeCode(t, rec, http.StatusBadRequest, "INVALID_REQUEST")
 					case method == http.MethodGet && byParamSegment(pattern):
 						require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -459,6 +468,8 @@ func TestAdminRawWriteSemantics(t *testing.T) {
 		require.NoError(t, f.db.First(&created, "origin_text = ?", "o").Error)
 		require.NotNil(t, created.Note)
 		assert.Equal(t, note, *created.Note)
+		require.NotNil(t, created.InteractedAt)
+		assert.True(t, interactedAt.Equal(*created.InteractedAt), "the raw admin write stores the v1.2 column")
 
 		rec = f.do(t, router, http.MethodPut, "/v1/mistakes/"+created.ID.String(), authorization, fmt.Sprintf(
 			`{"event_id":%q,"user_id":%q,"origin_text":"o","fixed_text":"f2","note":"changed"}`,
@@ -469,6 +480,8 @@ func TestAdminRawWriteSemantics(t *testing.T) {
 		assert.Equal(t, "f2", created.FixedText)
 		require.NotNil(t, created.Note)
 		assert.Equal(t, "changed", *created.Note)
+		require.NotNil(t, created.InteractedAt, "an omitted v1.2 column keeps its stored value")
+		assert.True(t, interactedAt.Equal(*created.InteractedAt))
 
 		// This table carries no foreign key (spec §2.1 keeps Mistake's
 		// event_id/user_id as scalar columns), so an unknown event_id is stored
@@ -511,7 +524,7 @@ func TestAdminRawWriteSemantics(t *testing.T) {
 
 		// The event.activity_id foreign key is still enforced.
 		rec = f.do(t, router, http.MethodPost, "/v1/practices", authorization, fmt.Sprintf(
-			`{"title":"orphan","start_time":%q,"activity_id":%q,"kind":"review","mode":"review"}`,
+			`{"title":"orphan","start_time":%q,"activity_id":%q,"kind":"review","mode":"report"}`,
 			time.Now().UTC().Format(time.RFC3339), uuid.NewString()))
 		assertEnvelopeCode(t, rec, http.StatusConflict, "RELATED_RECORDS_EXIST")
 
@@ -720,7 +733,7 @@ func TestPracticeCreateRequiresActivityAndKind(t *testing.T) {
 		{
 			name:        "zero activity_id",
 			body:        fmt.Sprintf(`{"title":"zero activity","start_time":%q,"activity_id":%q,"kind":"practice","mode":"report"}`, startTime, uuid.Nil.String()),
-			wantMessage: "activity_id is required",
+			wantMessage: "activity_id must not be zero",
 		},
 		{
 			name:        "missing kind",
