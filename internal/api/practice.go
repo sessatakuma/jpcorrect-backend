@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"jpcorrect-backend/internal/domain"
@@ -20,16 +21,26 @@ type practiceRequest struct {
 	Kind       json.RawMessage `json:"kind"`
 }
 
-// Only activity_id and kind carry forward on PUT. All other fields keep
-// their existing replacement semantics, and the caller sets the path ID.
+// activity_id and kind carry forward on PUT, and so do the v1.2 fields that
+// only a practice Event may carry. All other fields keep their existing
+// replacement semantics, and the caller sets the path ID.
 func bindPractice(c *gin.Context, existing *domain.Event) (*domain.Event, error) {
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+	}
+
 	var input *practiceRequest
 	// Decode before validation so a JSON null never reaches Gin's struct validator.
-	if err := json.NewDecoder(c.Request.Body).Decode(&input); err != nil {
+	if err := json.Unmarshal(body, &input); err != nil {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
 	}
 	if input == nil {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "practice data is required")
+	}
+	var provided map[string]json.RawMessage
+	if err := json.Unmarshal(body, &provided); err != nil {
+		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
 	}
 
 	practice := &input.Event
@@ -62,6 +73,33 @@ func bindPractice(c *gin.Context, existing *domain.Event) (*domain.Event, error)
 	}
 	if practice.Kind != domain.EventKindPractice && practice.Kind != domain.EventKindReview {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
+	}
+
+	if existing != nil {
+		if _, ok := provided["current_step"]; !ok {
+			practice.CurrentStep = existing.CurrentStep
+		}
+		if _, ok := provided["step_durations"]; !ok {
+			practice.StepDurations = existing.StepDurations
+		}
+		if _, ok := provided["recording_started_by"]; !ok {
+			practice.RecordingStartedBy = existing.RecordingStartedBy
+		}
+		if _, ok := provided["recording_started_at"]; !ok {
+			practice.RecordingStartedAt = existing.RecordingStartedAt
+		}
+		if _, ok := provided["recording_ended_at"]; !ok {
+			practice.RecordingEndedAt = existing.RecordingEndedAt
+		}
+	}
+
+	// Spec §2.1: recording audit fields belong only to the practice Event,
+	// whether they arrived in this request or survived from the stored row
+	// when a practice Event is converted to a review Event.
+	if practice.Kind == domain.EventKindReview &&
+		(practice.RecordingStartedBy != nil || practice.RecordingStartedAt != nil || practice.RecordingEndedAt != nil) {
+		return nil, errorWithMessage(domain.ErrInvalidRequest,
+			"recording audit fields are only allowed for practice events")
 	}
 	return practice, nil
 }

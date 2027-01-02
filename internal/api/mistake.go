@@ -1,7 +1,9 @@
 package api
 
 import (
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 
 	"jpcorrect-backend/internal/domain"
@@ -9,6 +11,46 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 )
+
+// decodeMistakeInput decodes the legacy Mistake request body and returns the
+// top-level JSON keys it carried. A JSON null body is rejected instead of
+// leaving a zero Mistake to panic or overwrite the row.
+func decodeMistakeInput(c *gin.Context) (*domain.Mistake, map[string]json.RawMessage, error) {
+	body, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+	}
+
+	var mistake *domain.Mistake
+	if err := json.Unmarshal(body, &mistake); err != nil {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+	}
+	if mistake == nil {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "mistake data is required")
+	}
+
+	var provided map[string]json.RawMessage
+	if err := json.Unmarshal(body, &provided); err != nil {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+	}
+	return mistake, provided, nil
+}
+
+func validMistakeConfidence(v domain.MistakeConfidence) bool {
+	switch v {
+	case domain.MistakeConfidenceLow, domain.MistakeConfidenceMedium, domain.MistakeConfidenceHigh:
+		return true
+	}
+	return false
+}
+
+func validMistakeCorrectionSource(v domain.MistakeCorrectionSource) bool {
+	switch v {
+	case domain.MistakeCorrectionSourceInitial, domain.MistakeCorrectionSourceChatbot:
+		return true
+	}
+	return false
+}
 
 // @Summary Get a mistake by ID
 // @Tags mistakes
@@ -54,13 +96,33 @@ func (a *API) MistakeGetHandler(c *gin.Context) {
 // @Security BearerAuth
 // @Router /v1/mistakes [post]
 func (a *API) MistakeCreateHandler(c *gin.Context) {
-	var mistake domain.Mistake
-	if err := c.ShouldBindJSON(&mistake); err != nil {
-		writeError(c, errorWithMessage(domain.ErrInvalidRequest, err.Error()))
+	mistake, provided, err := decodeMistakeInput(c)
+	if err != nil {
+		writeError(c, err)
 		return
 	}
 
-	if err := a.mistakeRepo.Create(c.Request.Context(), &mistake); err != nil {
+	if _, ok := provided["confidence"]; ok {
+		if !validMistakeConfidence(mistake.Confidence) {
+			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+				"confidence must be one of low, medium, high"))
+			return
+		}
+	} else {
+		mistake.Confidence = domain.MistakeConfidenceMedium
+	}
+
+	if _, ok := provided["latest_correction_source"]; ok {
+		if !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
+			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+				"latest_correction_source must be one of initial, chatbot"))
+			return
+		}
+	} else {
+		mistake.LatestCorrectionSource = domain.MistakeCorrectionSourceInitial
+	}
+
+	if err := a.mistakeRepo.Create(c.Request.Context(), mistake); err != nil {
 		if errors.Is(err, domain.ErrDuplicateEntry) {
 			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Mistake already exists"))
 			return
@@ -94,7 +156,7 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 	}
 
 	// Check if record exists first
-	_, err = a.mistakeRepo.GetByID(c.Request.Context(), id)
+	existing, err := a.mistakeRepo.GetByID(c.Request.Context(), id)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			writeError(c, errorWithMessage(domain.ErrNotFound, "Mistake not found"))
@@ -104,14 +166,43 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	var mistake domain.Mistake
-	if err := c.ShouldBindJSON(&mistake); err != nil {
-		writeError(c, errorWithMessage(domain.ErrInvalidRequest, err.Error()))
+	mistake, provided, err := decodeMistakeInput(c)
+	if err != nil {
+		writeError(c, err)
 		return
 	}
 
+	// Spec §2.1 fields omitted by legacy clients keep their stored values: a
+	// full-row Save must not blank the enums or clear the latest correction.
+	if _, ok := provided["confidence"]; ok {
+		if !validMistakeConfidence(mistake.Confidence) {
+			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+				"confidence must be one of low, medium, high"))
+			return
+		}
+	} else {
+		mistake.Confidence = existing.Confidence
+	}
+
+	if _, ok := provided["latest_correction_source"]; ok {
+		if !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
+			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+				"latest_correction_source must be one of initial, chatbot"))
+			return
+		}
+	} else {
+		mistake.LatestCorrectionSource = existing.LatestCorrectionSource
+	}
+
+	if _, ok := provided["latest_correction_text"]; !ok {
+		mistake.LatestCorrectionText = existing.LatestCorrectionText
+	}
+	if _, ok := provided["interacted_at"]; !ok {
+		mistake.InteractedAt = existing.InteractedAt
+	}
+
 	mistake.ID = id
-	if err := a.mistakeRepo.Update(c.Request.Context(), &mistake); err != nil {
+	if err := a.mistakeRepo.Update(c.Request.Context(), mistake); err != nil {
 		if errors.Is(err, domain.ErrDuplicateEntry) {
 			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Mistake already exists"))
 			return

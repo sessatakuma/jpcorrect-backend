@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 
 	"jpcorrect-backend/internal/domain"
@@ -249,6 +250,141 @@ func TestPracticeUpdateRejectsExplicitInvalidRequiredFields(t *testing.T) {
 		assert.Equal(t, otherActivityID, stored.ActivityID)
 		assert.Equal(t, domain.EventKindReview, stored.Kind)
 	})
+}
+
+func newPracticeUser(t *testing.T, db *gorm.DB) uuid.UUID {
+	t.Helper()
+
+	user := domain.User{
+		ID:    uuid.New(),
+		Email: fmt.Sprintf("practice-recording-%s@example.com", uuid.NewString()),
+		Name:  "Recording Host",
+	}
+	require.NoError(t, db.WithContext(context.Background()).Create(&user).Error)
+	return user.ID
+}
+
+// TestPracticeRejectsRecordingAuditFieldsForReview pins spec §2.1: recording
+// audit fields belong only to a practice Event, so a review create or update
+// carrying any of them is rejected before any write.
+func TestPracticeRejectsRecordingAuditFieldsForReview(t *testing.T) {
+	router, db, activityID := newPracticeTestEnv(t)
+	userID := newPracticeUser(t, db)
+
+	fields := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{name: "recording_started_by", field: "recording_started_by", value: fmt.Sprintf(`"%s"`, userID)},
+		{name: "recording_started_at", field: "recording_started_at", value: `"2026-02-01T00:00:00Z"`},
+		{name: "recording_ended_at", field: "recording_ended_at", value: `"2026-02-01T00:05:00Z"`},
+	}
+
+	for _, tc := range fields {
+		t.Run("post "+tc.name, func(t *testing.T) {
+			body := fmt.Sprintf(
+				`{"title":"review with audit","activity_id":"%s","kind":"review","start_time":"2026-02-01T00:00:00Z","%s":%s}`,
+				activityID, tc.field, tc.value)
+			rec := servePracticeRequest(t, router, http.MethodPost, "/v1/practices", body)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+		})
+	}
+
+	var count int64
+	require.NoError(t, db.WithContext(context.Background()).Model(&domain.Event{}).Count(&count).Error)
+	assert.Zero(t, count, "rejected review creates must not write an Event row")
+
+	for _, tc := range fields {
+		t.Run("put "+tc.name, func(t *testing.T) {
+			putActivityID := newPracticeActivity(t, db, 1)
+			event := newPracticeEvent(t, db, putActivityID, domain.EventKindReview, "original review")
+			body := fmt.Sprintf(
+				`{"title":"review with audit","kind":"review","start_time":"2026-02-01T00:00:00Z","%s":%s}`,
+				tc.field, tc.value)
+			rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+			stored := reloadPracticeEvent(t, db, event.ID)
+			assert.Equal(t, "original review", stored.Title, "a rejected update must not write any field")
+			assert.Nil(t, stored.RecordingStartedBy)
+			assert.Nil(t, stored.RecordingStartedAt)
+			assert.Nil(t, stored.RecordingEndedAt)
+		})
+	}
+}
+
+// TestPracticeUpdateRejectsReviewWithResidualRecordingAudit pins the other
+// half of the rule: converting a recorded practice Event to review must not
+// silently keep its audit fields.
+func TestPracticeUpdateRejectsReviewWithResidualRecordingAudit(t *testing.T) {
+	router, db, activityID := newPracticeTestEnv(t)
+	userID := newPracticeUser(t, db)
+
+	started := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	ended := started.Add(5 * time.Minute)
+	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "recorded practice")
+	event.RecordingStartedBy = &userID
+	event.RecordingStartedAt = &started
+	event.RecordingEndedAt = &ended
+	require.NoError(t, db.WithContext(context.Background()).Save(&event).Error)
+
+	body := `{"title":"switch to review","kind":"review","start_time":"2026-02-01T00:00:00Z"}`
+	rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	env := decodeEnvelope(t, rec)
+	assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+	stored := reloadPracticeEvent(t, db, event.ID)
+	assert.Equal(t, domain.EventKindPractice, stored.Kind)
+	assert.Equal(t, "recorded practice", stored.Title, "a rejected update must not write any field")
+	require.NotNil(t, stored.RecordingStartedBy)
+	assert.Equal(t, userID, *stored.RecordingStartedBy)
+	require.NotNil(t, stored.RecordingStartedAt)
+	assert.True(t, started.Equal(*stored.RecordingStartedAt))
+	require.NotNil(t, stored.RecordingEndedAt)
+	assert.True(t, ended.Equal(*stored.RecordingEndedAt))
+}
+
+// TestPracticeUpdatePreservesAuditAndStepFieldsWhenOmitted pins the PUT
+// contract for the v1.2 fields: a legacy body that omits them keeps the stored
+// values instead of zeroing step progress or clearing recording audit data.
+func TestPracticeUpdatePreservesAuditAndStepFieldsWhenOmitted(t *testing.T) {
+	router, db, activityID := newPracticeTestEnv(t)
+	userID := newPracticeUser(t, db)
+
+	started := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	ended := started.Add(5 * time.Minute)
+	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+	event.CurrentStep = 3
+	event.StepDurations = datatypes.JSON(`[60,120]`)
+	event.RecordingStartedBy = &userID
+	event.RecordingStartedAt = &started
+	event.RecordingEndedAt = &ended
+	require.NoError(t, db.WithContext(context.Background()).Save(&event).Error)
+
+	body := `{"title":"updated","start_time":"2026-02-01T00:00:00Z","expected_duration":45,"mode":"conversation"}`
+	rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	stored := reloadPracticeEvent(t, db, event.ID)
+	assert.Equal(t, "updated", stored.Title)
+	assert.Equal(t, 3, stored.CurrentStep, "omitted current_step must keep the existing value")
+	assert.JSONEq(t, `[60,120]`, string(stored.StepDurations), "omitted step_durations must keep the existing value")
+	require.NotNil(t, stored.RecordingStartedBy)
+	assert.Equal(t, userID, *stored.RecordingStartedBy, "omitted recording_started_by must keep the existing value")
+	require.NotNil(t, stored.RecordingStartedAt)
+	assert.True(t, started.Equal(*stored.RecordingStartedAt), "omitted recording_started_at must keep the existing value")
+	require.NotNil(t, stored.RecordingEndedAt)
+	assert.True(t, ended.Equal(*stored.RecordingEndedAt), "omitted recording_ended_at must keep the existing value")
 }
 
 // TestPracticeUpdateDoesNotRetargetByBodyID guards that event_id in the PUT

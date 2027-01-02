@@ -1,0 +1,257 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+
+	"jpcorrect-backend/internal/domain"
+	"jpcorrect-backend/internal/repository"
+	"jpcorrect-backend/internal/testutil"
+)
+
+// newMistakeTestEnv wires the legacy mistake handlers to a real PostgreSQL
+// schema so the regression tests observe both HTTP responses and persisted rows.
+func newMistakeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB) {
+	t.Helper()
+
+	db := testutil.NewPostgresDB(t)
+	api := &API{mistakeRepo: repository.NewGormMistakeRepository(db)}
+	router := gin.New()
+	router.POST("/v1/mistakes", api.MistakeCreateHandler)
+	router.PUT("/v1/mistakes/:id", api.MistakeUpdateHandler)
+	return router, db
+}
+
+func serveMistakeRequest(t *testing.T, router *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+
+	req := httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func newMistakeParents(t *testing.T, db *gorm.DB) (eventID, userID uuid.UUID) {
+	t.Helper()
+
+	ctx := context.Background()
+	user := domain.User{
+		ID:    uuid.New(),
+		Email: fmt.Sprintf("mistake-api-%s@example.com", uuid.NewString()),
+		Name:  "Mistake Owner",
+	}
+	require.NoError(t, db.WithContext(ctx).Create(&user).Error)
+
+	activityID := newPracticeActivity(t, db, 1)
+	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "mistake event")
+	return event.ID, user.ID
+}
+
+func newMistakeFixture(t *testing.T, db *gorm.DB) domain.Mistake {
+	t.Helper()
+
+	eventID, userID := newMistakeParents(t, db)
+	latest := "chatbot correction"
+	interactedAt := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	mistake := domain.Mistake{
+		ID:                     uuid.New(),
+		EventID:                eventID,
+		UserID:                 userID,
+		Type:                   domain.MistakeTypeGrammar,
+		OriginText:             "original origin",
+		FixedText:              "original fixed",
+		Confidence:             domain.MistakeConfidenceHigh,
+		LatestCorrectionText:   &latest,
+		LatestCorrectionSource: domain.MistakeCorrectionSourceChatbot,
+		InteractedAt:           &interactedAt,
+	}
+	require.NoError(t, db.WithContext(context.Background()).Create(&mistake).Error)
+	return mistake
+}
+
+func reloadMistake(t *testing.T, db *gorm.DB, id uuid.UUID) domain.Mistake {
+	t.Helper()
+
+	var mistake domain.Mistake
+	require.NoError(t, db.WithContext(context.Background()).First(&mistake, "id = ?", id).Error)
+	return mistake
+}
+
+// TestMistakeUpdatePreservesNewFieldsWhenOmitted pins spec §2.1: a legacy
+// client that omits the v1.2 fields can still update the old columns, while
+// confidence, the latest correction and interacted_at keep their stored values.
+func TestMistakeUpdatePreservesNewFieldsWhenOmitted(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	existing := newMistakeFixture(t, db)
+
+	body := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"updated origin","fixed_text":"updated fixed","start_offset_sec":1.5,"end_offset_sec":2.5,"comment":"c","note":"n"}`,
+		existing.EventID, existing.UserID)
+	rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var updated domain.Mistake
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	assert.Equal(t, domain.MistakeTypeVocab, updated.Type)
+	assert.Equal(t, "updated origin", updated.OriginText)
+	assert.Equal(t, "updated fixed", updated.FixedText)
+	assert.Equal(t, domain.MistakeConfidenceHigh, updated.Confidence)
+	assert.Equal(t, domain.MistakeCorrectionSourceChatbot, updated.LatestCorrectionSource)
+	require.NotNil(t, updated.LatestCorrectionText)
+	assert.Equal(t, "chatbot correction", *updated.LatestCorrectionText)
+	require.NotNil(t, updated.InteractedAt)
+
+	stored := reloadMistake(t, db, existing.ID)
+	assert.Equal(t, domain.MistakeTypeVocab, stored.Type)
+	assert.Equal(t, "updated origin", stored.OriginText)
+	assert.Equal(t, "updated fixed", stored.FixedText)
+	assert.Equal(t, domain.MistakeConfidenceHigh, stored.Confidence, "omitted confidence must keep the existing value")
+	assert.Equal(t, domain.MistakeCorrectionSourceChatbot, stored.LatestCorrectionSource,
+		"omitted latest_correction_source must keep the existing value")
+	require.NotNil(t, stored.LatestCorrectionText, "omitted latest_correction_text must keep the existing value")
+	assert.Equal(t, "chatbot correction", *stored.LatestCorrectionText)
+	require.NotNil(t, stored.InteractedAt, "omitted interacted_at must keep the existing value")
+	assert.True(t, existing.InteractedAt.Equal(*stored.InteractedAt))
+}
+
+// TestMistakeUpdateRejectsInvalidNewEnums pins that an explicit empty or unknown
+// enum value is rejected with 400 INVALID_REQUEST and leaves the row untouched.
+func TestMistakeUpdateRejectsInvalidNewEnums(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty confidence", body: `{"confidence":""}`},
+		{name: "unknown confidence", body: `{"confidence":"very_high"}`},
+		{name: "null confidence", body: `{"confidence":null}`},
+		{name: "empty latest correction source", body: `{"latest_correction_source":""}`},
+		{name: "unknown latest correction source", body: `{"latest_correction_source":"human"}`},
+		{name: "null body", body: `null`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			existing := newMistakeFixture(t, db)
+
+			rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), tc.body)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+			stored := reloadMistake(t, db, existing.ID)
+			assert.Equal(t, existing.OriginText, stored.OriginText, "a rejected update must not write any field")
+			assert.Equal(t, existing.FixedText, stored.FixedText)
+			assert.Equal(t, domain.MistakeConfidenceHigh, stored.Confidence)
+			assert.Equal(t, domain.MistakeCorrectionSourceChatbot, stored.LatestCorrectionSource)
+			require.NotNil(t, stored.LatestCorrectionText)
+			assert.Equal(t, "chatbot correction", *stored.LatestCorrectionText)
+			require.NotNil(t, stored.InteractedAt)
+			assert.True(t, existing.InteractedAt.Equal(*stored.InteractedAt))
+		})
+	}
+}
+
+// TestMistakeUpdateAppliesExplicitNewFields pins the other side of presence
+// detection: explicitly provided valid values (including null to clear the
+// nullable correction) are applied instead of always kept from the old row.
+func TestMistakeUpdateAppliesExplicitNewFields(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	existing := newMistakeFixture(t, db)
+
+	body := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"grammar","origin_text":"original origin","fixed_text":"original fixed","confidence":"low","latest_correction_source":"initial","latest_correction_text":null,"interacted_at":null}`,
+		existing.EventID, existing.UserID)
+	rec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), body)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	stored := reloadMistake(t, db, existing.ID)
+	assert.Equal(t, domain.MistakeConfidenceLow, stored.Confidence)
+	assert.Equal(t, domain.MistakeCorrectionSourceInitial, stored.LatestCorrectionSource)
+	assert.Nil(t, stored.LatestCorrectionText)
+	assert.Nil(t, stored.InteractedAt)
+}
+
+// TestMistakeCreateValidatesNewEnums pins spec §2.1 defaults and validation on
+// create: omitted enums get medium/initial, while explicitly empty or unknown
+// enum values are rejected before any write.
+func TestMistakeCreateValidatesNewEnums(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	eventID, userID := newMistakeParents(t, db)
+
+	invalid := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "empty confidence",
+			body: fmt.Sprintf(`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f","confidence":""}`, eventID, userID),
+		},
+		{
+			name: "unknown confidence",
+			body: fmt.Sprintf(`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f","confidence":"extreme"}`, eventID, userID),
+		},
+		{
+			name: "null confidence",
+			body: fmt.Sprintf(`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f","confidence":null}`, eventID, userID),
+		},
+		{
+			name: "empty latest correction source",
+			body: fmt.Sprintf(`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f","latest_correction_source":""}`, eventID, userID),
+		},
+		{
+			name: "unknown latest correction source",
+			body: fmt.Sprintf(`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f","latest_correction_source":"human"}`, eventID, userID),
+		},
+	}
+
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", tc.body)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+		})
+	}
+
+	var count int64
+	require.NoError(t, db.WithContext(context.Background()).Model(&domain.Mistake{}).Count(&count).Error)
+	assert.Zero(t, count, "rejected creates must not write a Mistake row")
+
+	t.Run("omitted enums keep defaults", func(t *testing.T) {
+		body := fmt.Sprintf(
+			`{"event_id":"%s","user_id":"%s","origin_text":"o","fixed_text":"f"}`, eventID, userID)
+		rec := serveMistakeRequest(t, router, http.MethodPost, "/v1/mistakes", body)
+
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var created domain.Mistake
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+		assert.Equal(t, domain.MistakeConfidenceMedium, created.Confidence)
+		assert.Equal(t, domain.MistakeCorrectionSourceInitial, created.LatestCorrectionSource)
+
+		stored := reloadMistake(t, db, created.ID)
+		assert.Equal(t, domain.MistakeConfidenceMedium, stored.Confidence)
+		assert.Equal(t, domain.MistakeCorrectionSourceInitial, stored.LatestCorrectionSource)
+		assert.Nil(t, stored.LatestCorrectionText)
+		assert.Nil(t, stored.InteractedAt)
+	})
+}
