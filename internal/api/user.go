@@ -60,6 +60,15 @@ func (a *API) UserCreateHandler(c *gin.Context) {
 		return
 	}
 
+	// supabase_user_id is the identity binding looked up from JWT.sub
+	// (spec §1.2, §2.1). The legacy user routes are not an identity bootstrap,
+	// so they must never set it.
+	if user.SupabaseUserID != nil {
+		writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+			"supabase_user_id cannot be set through this endpoint"))
+		return
+	}
+
 	if err := a.userRepo.Create(c.Request.Context(), &user); err != nil {
 		if errors.Is(err, domain.ErrDuplicateEntry) {
 			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "User already exists"))
@@ -93,7 +102,7 @@ func (a *API) UserUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	_, err = a.userRepo.GetByID(c.Request.Context(), id)
+	existing, err := a.userRepo.GetByID(c.Request.Context(), id)
 	if err != nil {
 		if errors.Is(err, domain.ErrNotFound) {
 			writeError(c, errorWithMessage(domain.ErrNotFound, "User not found"))
@@ -108,6 +117,16 @@ func (a *API) UserUpdateHandler(c *gin.Context) {
 		writeError(c, errorWithMessage(domain.ErrInvalidRequest, err.Error()))
 		return
 	}
+
+	// The legacy update route must not change the Supabase identity binding,
+	// and omitting the field must keep the existing mapping instead of
+	// clearing it through the full-row Save.
+	if user.SupabaseUserID != nil {
+		writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+			"supabase_user_id cannot be modified through this endpoint"))
+		return
+	}
+	user.SupabaseUserID = existing.SupabaseUserID
 
 	user.ID = id
 	if err := a.userRepo.Update(c.Request.Context(), &user); err != nil {
