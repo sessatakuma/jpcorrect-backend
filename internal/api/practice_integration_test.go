@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,13 +24,42 @@ import (
 	"jpcorrect-backend/internal/testutil"
 )
 
+// blockingBodyReader blocks the first body read until release is closed, which
+// lets an interleaved PUT commit while the first request is still decoding its
+// body (before it opens the row-locking transaction).
+type blockingBodyReader struct {
+	reader  io.Reader
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingBodyReader) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.reader.Read(p)
+}
+
+func newBlockingJSONRequest(method, target, body string) (*http.Request, *blockingBodyReader) {
+	blocked := &blockingBodyReader{
+		reader:  strings.NewReader(body),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	req := httptest.NewRequest(method, target, blocked)
+	req.Header.Set("Content-Type", "application/json")
+	return req, blocked
+}
+
 // newPracticeTestEnv wires the real handlers to a real PostgreSQL schema so the
 // regression tests observe both HTTP responses and the persisted Event rows.
 func newPracticeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB, uuid.UUID) {
 	t.Helper()
 
 	db := testutil.NewPostgresDB(t)
-	api := &API{eventRepo: repository.NewGormEventRepository(db)}
+	api := &API{db: db, eventRepo: repository.NewGormEventRepository(db)}
 	router := gin.New()
 	router.POST("/v1/practices", api.PracticeCreateHandler)
 	router.PUT("/v1/practices/:id", api.PracticeUpdateHandler)
@@ -38,6 +69,11 @@ func newPracticeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB, uuid.UUID) {
 
 func newPracticeActivity(t *testing.T, db *gorm.DB, sequence int) uuid.UUID {
 	t.Helper()
+	return newPracticeActivityWithMode(t, db, sequence, domain.ActivityModeReport)
+}
+
+func newPracticeActivityWithMode(t *testing.T, db *gorm.DB, sequence int, mode domain.ActivityMode) uuid.UUID {
+	t.Helper()
 
 	ctx := context.Background()
 	guild := domain.Guild{ID: uuid.New(), Name: "practice api test guild " + uuid.NewString()}
@@ -46,13 +82,18 @@ func newPracticeActivity(t *testing.T, db *gorm.DB, sequence int) uuid.UUID {
 		ID:             uuid.New(),
 		GuildID:        guild.ID,
 		SequenceNumber: sequence,
-		Mode:           domain.ActivityModeReport,
+		Mode:           mode,
 	}
 	require.NoError(t, db.WithContext(ctx).Create(&activity).Error)
 	return activity.ID
 }
 
 func newPracticeEvent(t *testing.T, db *gorm.DB, activityID uuid.UUID, kind domain.EventKind, title string) domain.Event {
+	t.Helper()
+	return newPracticeEventWithMode(t, db, activityID, kind, domain.EventModeReport, title)
+}
+
+func newPracticeEventWithMode(t *testing.T, db *gorm.DB, activityID uuid.UUID, kind domain.EventKind, mode domain.EventMode, title string) domain.Event {
 	t.Helper()
 
 	event := domain.Event{
@@ -62,7 +103,7 @@ func newPracticeEvent(t *testing.T, db *gorm.DB, activityID uuid.UUID, kind doma
 		Title:            title,
 		StartTime:        time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
 		ExpectedDuration: 30,
-		Mode:             domain.EventModeReport,
+		Mode:             mode,
 	}
 	require.NoError(t, db.WithContext(context.Background()).Create(&event).Error)
 	return event
@@ -166,7 +207,7 @@ func TestPracticeUpdatePreservesRequiredFieldsWhenOmitted(t *testing.T) {
 	router, db, activityID := newPracticeTestEnv(t)
 	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
 
-	body := `{"title":"updated","start_time":"2026-02-01T00:00:00Z","expected_duration":45,"mode":"conversation"}`
+	body := `{"title":"updated","start_time":"2026-02-01T00:00:00Z","expected_duration":45}`
 	rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -176,6 +217,7 @@ func TestPracticeUpdatePreservesRequiredFieldsWhenOmitted(t *testing.T) {
 	assert.Equal(t, activityID, updated.ActivityID)
 	assert.Equal(t, domain.EventKindPractice, updated.Kind)
 	assert.Equal(t, "updated", updated.Title)
+	assert.Equal(t, domain.EventModeReport, updated.Mode)
 
 	stored := reloadPracticeEvent(t, db, event.ID)
 	assert.Equal(t, event.ID, stored.ID)
@@ -183,7 +225,7 @@ func TestPracticeUpdatePreservesRequiredFieldsWhenOmitted(t *testing.T) {
 	assert.Equal(t, domain.EventKindPractice, stored.Kind, "omitted kind must keep the existing value")
 	assert.Equal(t, "updated", stored.Title)
 	assert.Equal(t, 45.0, stored.ExpectedDuration)
-	assert.Equal(t, domain.EventModeConversation, stored.Mode)
+	assert.Equal(t, domain.EventModeReport, stored.Mode, "omitted mode must keep the Activity's mode")
 }
 
 // TestPracticeUpdateRejectsExplicitInvalidRequiredFields pins the other half of
@@ -370,13 +412,14 @@ func TestPracticeUpdatePreservesAuditAndStepFieldsWhenOmitted(t *testing.T) {
 	event.RecordingEndedAt = &ended
 	require.NoError(t, db.WithContext(context.Background()).Save(&event).Error)
 
-	body := `{"title":"updated","start_time":"2026-02-01T00:00:00Z","expected_duration":45,"mode":"conversation"}`
+	body := `{"title":"updated","start_time":"2026-02-01T00:00:00Z","expected_duration":45}`
 	rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
 
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 	stored := reloadPracticeEvent(t, db, event.ID)
 	assert.Equal(t, "updated", stored.Title)
+	assert.Equal(t, domain.EventModeReport, stored.Mode, "omitted mode must keep the Activity's mode")
 	assert.Equal(t, 3, stored.CurrentStep, "omitted current_step must keep the existing value")
 	assert.JSONEq(t, `[60,120]`, string(stored.StepDurations), "omitted step_durations must keep the existing value")
 	require.NotNil(t, stored.RecordingStartedBy)
@@ -410,4 +453,185 @@ func TestPracticeUpdateDoesNotRetargetByBodyID(t *testing.T) {
 	storedOther := reloadPracticeEvent(t, db, other.ID)
 	assert.Equal(t, "other", storedOther.Title, "the body event_id must not retarget another row")
 	assert.Equal(t, otherActivityID, storedOther.ActivityID)
+}
+
+// TestPracticeCreateDefaultsModeFromActivity pins spec §2.1 / §2.2: when a
+// create omits mode, Event.mode mirrors the authoritative Activity.mode.
+func TestPracticeCreateDefaultsModeFromActivity(t *testing.T) {
+	t.Run("report activity", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		body := fmt.Sprintf(`{"title":"report mirror","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z"}`, activityID)
+		rec := servePracticeRequest(t, router, http.MethodPost, "/v1/practices", body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var created domain.Event
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+		assert.Equal(t, domain.EventModeReport, created.Mode)
+
+		stored := reloadPracticeEvent(t, db, created.ID)
+		assert.Equal(t, domain.EventModeReport, stored.Mode)
+	})
+
+	t.Run("conversation activity", func(t *testing.T) {
+		router, db, _ := newPracticeTestEnv(t)
+		activityID := newPracticeActivityWithMode(t, db, 2, domain.ActivityModeConversation)
+		body := fmt.Sprintf(`{"title":"conversation mirror","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z"}`, activityID)
+		rec := servePracticeRequest(t, router, http.MethodPost, "/v1/practices", body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var created domain.Event
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+		assert.Equal(t, domain.EventModeConversation, created.Mode)
+
+		stored := reloadPracticeEvent(t, db, created.ID)
+		assert.Equal(t, domain.EventModeConversation, stored.Mode)
+	})
+
+	t.Run("explicit matching mode", func(t *testing.T) {
+		router, db, _ := newPracticeTestEnv(t)
+		activityID := newPracticeActivityWithMode(t, db, 2, domain.ActivityModeConversation)
+		body := fmt.Sprintf(`{"title":"explicit mirror","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":"conversation"}`, activityID)
+		rec := servePracticeRequest(t, router, http.MethodPost, "/v1/practices", body)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var created domain.Event
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+		assert.Equal(t, domain.EventModeConversation, created.Mode)
+	})
+}
+
+// TestPracticeRejectsModeMismatchAndInvalidValues pins that discussion, review,
+// unknown and mismatched modes are rejected with 400 INVALID_REQUEST on both
+// POST and PUT, and that nothing is written.
+func TestPracticeRejectsModeMismatchAndInvalidValues(t *testing.T) {
+	t.Run("create", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "discussion", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":"discussion"}`, activityID)},
+			{name: "review", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":"review"}`, activityID)},
+			{name: "unknown", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":"garbage"}`, activityID)},
+			{name: "empty", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":""}`, activityID)},
+			{name: "null", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":null}`, activityID)},
+			{name: "mismatch", body: fmt.Sprintf(`{"title":"bad","activity_id":"%s","kind":"practice","start_time":"2026-01-01T00:00:00Z","mode":"conversation"}`, activityID)},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := servePracticeRequest(t, router, http.MethodPost, "/v1/practices", tc.body)
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				env := decodeEnvelope(t, rec)
+				assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+			})
+		}
+
+		var count int64
+		require.NoError(t, db.WithContext(context.Background()).Model(&domain.Event{}).Count(&count).Error)
+		assert.Zero(t, count, "rejected creates must not write an Event row")
+	})
+
+	t.Run("update", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "discussion", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":"discussion"}`},
+			{name: "review", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":"review"}`},
+			{name: "unknown", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":"garbage"}`},
+			{name: "empty", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":""}`},
+			{name: "null", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":null}`},
+			{name: "mismatch", body: `{"title":"bad","start_time":"2026-02-01T00:00:00Z","mode":"conversation"}`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), tc.body)
+				require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+				env := decodeEnvelope(t, rec)
+				assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+				stored := reloadPracticeEvent(t, db, event.ID)
+				assert.Equal(t, "original", stored.Title, "a rejected update must not write any field")
+				assert.Equal(t, domain.EventModeReport, stored.Mode)
+			})
+		}
+	})
+
+	t.Run("update rejects stored mode inconsistent with activity", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		event := newPracticeEventWithMode(t, db, activityID, domain.EventKindPractice, domain.EventModeConversation, "inconsistent")
+
+		body := `{"title":"should not write","start_time":"2026-02-01T00:00:00Z"}`
+		rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		env := decodeEnvelope(t, rec)
+		assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+		stored := reloadPracticeEvent(t, db, event.ID)
+		assert.Equal(t, "inconsistent", stored.Title)
+		assert.Equal(t, domain.EventModeConversation, stored.Mode)
+	})
+}
+
+// TestPracticeInterleavedUpdatesPreserveConcurrentAuditAndStepFields is the
+// lost-update regression: the first PUT blocks reading its body (before it
+// opens the transaction), the second PUT commits recording audit data and step
+// progress, then the first finishes with the locked row's values merged in.
+func TestPracticeInterleavedUpdatesPreserveConcurrentAuditAndStepFields(t *testing.T) {
+	router, db, activityID := newPracticeTestEnv(t)
+	userID := newPracticeUser(t, db)
+	event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+
+	firstBody := `{"title":"first update","start_time":"2026-02-02T00:00:00Z","expected_duration":40}`
+	req, blocked := newBlockingJSONRequest(http.MethodPut, "/v1/practices/"+event.ID.String(), firstBody)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		firstDone <- rec
+	}()
+
+	select {
+	case <-blocked.started:
+	case <-time.After(5 * time.Second):
+		close(blocked.release)
+		t.Fatal("first PUT did not start reading its body")
+	}
+
+	secondStarted := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
+	secondEnded := secondStarted.Add(2 * time.Minute)
+	secondBody := fmt.Sprintf(
+		`{"title":"second update","start_time":"2026-02-03T00:00:00Z","expected_duration":50,"mode":"report","recording_started_by":"%s","recording_started_at":"%s","recording_ended_at":"%s","current_step":4,"step_durations":[30,40]}`,
+		userID, secondStarted.Format(time.RFC3339), secondEnded.Format(time.RFC3339))
+	secondRec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), secondBody)
+	require.Equal(t, http.StatusOK, secondRec.Code, secondRec.Body.String())
+
+	close(blocked.release)
+	var firstRec *httptest.ResponseRecorder
+	select {
+	case firstRec = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first PUT did not complete after releasing its body")
+	}
+	require.Equal(t, http.StatusOK, firstRec.Code, firstRec.Body.String())
+
+	stored := reloadPracticeEvent(t, db, event.ID)
+	assert.Equal(t, "first update", stored.Title, "the first request's own field must be applied")
+	assert.Equal(t, 40.0, stored.ExpectedDuration)
+	require.NotNil(t, stored.RecordingStartedBy, "the second request's audit data must survive")
+	assert.Equal(t, userID, *stored.RecordingStartedBy)
+	require.NotNil(t, stored.RecordingStartedAt)
+	assert.True(t, secondStarted.Equal(*stored.RecordingStartedAt))
+	require.NotNil(t, stored.RecordingEndedAt)
+	assert.True(t, secondEnded.Equal(*stored.RecordingEndedAt))
+	assert.Equal(t, 4, stored.CurrentStep)
+	assert.JSONEq(t, `[30,40]`, string(stored.StepDurations))
 }

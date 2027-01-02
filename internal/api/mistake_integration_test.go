@@ -27,7 +27,7 @@ func newMistakeTestEnv(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 
 	db := testutil.NewPostgresDB(t)
-	api := &API{mistakeRepo: repository.NewGormMistakeRepository(db)}
+	api := &API{db: db, mistakeRepo: repository.NewGormMistakeRepository(db)}
 	router := gin.New()
 	router.POST("/v1/mistakes", api.MistakeCreateHandler)
 	router.PUT("/v1/mistakes/:id", api.MistakeUpdateHandler)
@@ -254,4 +254,60 @@ func TestMistakeCreateValidatesNewEnums(t *testing.T) {
 		assert.Nil(t, stored.LatestCorrectionText)
 		assert.Nil(t, stored.InteractedAt)
 	})
+}
+
+// TestMistakeInterleavedUpdatesPreserveLatestCorrection is the lost-update
+// regression: the first PUT blocks reading its body (before it opens the
+// transaction), the second PUT commits new v1.2 correction fields, then the
+// first finishes with the locked row's values merged in.
+func TestMistakeInterleavedUpdatesPreserveLatestCorrection(t *testing.T) {
+	router, db := newMistakeTestEnv(t)
+	existing := newMistakeFixture(t, db)
+
+	firstBody := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"vocab","origin_text":"first origin","fixed_text":"first fixed","start_offset_sec":1.5,"end_offset_sec":2.5,"comment":"first","note":"first"}`,
+		existing.EventID, existing.UserID)
+	req, blocked := newBlockingJSONRequest(http.MethodPut, "/v1/mistakes/"+existing.ID.String(), firstBody)
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		firstDone <- rec
+	}()
+
+	select {
+	case <-blocked.started:
+	case <-time.After(5 * time.Second):
+		close(blocked.release)
+		t.Fatal("first PUT did not start reading its body")
+	}
+
+	interacted := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	secondBody := fmt.Sprintf(
+		`{"event_id":"%s","user_id":"%s","type":"grammar","origin_text":"second origin","fixed_text":"second fixed","confidence":"low","latest_correction_source":"initial","latest_correction_text":"second correction","interacted_at":"%s"}`,
+		existing.EventID, existing.UserID, interacted.Format(time.RFC3339))
+	secondRec := serveMistakeRequest(t, router, http.MethodPut, "/v1/mistakes/"+existing.ID.String(), secondBody)
+	require.Equal(t, http.StatusOK, secondRec.Code, secondRec.Body.String())
+
+	close(blocked.release)
+	var firstRec *httptest.ResponseRecorder
+	select {
+	case firstRec = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first PUT did not complete after releasing its body")
+	}
+	require.Equal(t, http.StatusOK, firstRec.Code, firstRec.Body.String())
+
+	stored := reloadMistake(t, db, existing.ID)
+	assert.Equal(t, domain.MistakeTypeVocab, stored.Type, "the first request's own fields must be applied")
+	assert.Equal(t, "first origin", stored.OriginText)
+	assert.Equal(t, "first fixed", stored.FixedText)
+	assert.Equal(t, domain.MistakeConfidenceLow, stored.Confidence,
+		"the concurrent confidence must not be overwritten by the old snapshot")
+	assert.Equal(t, domain.MistakeCorrectionSourceInitial, stored.LatestCorrectionSource)
+	require.NotNil(t, stored.LatestCorrectionText)
+	assert.Equal(t, "second correction", *stored.LatestCorrectionText)
+	require.NotNil(t, stored.InteractedAt)
+	assert.True(t, interacted.Equal(*stored.InteractedAt))
 }

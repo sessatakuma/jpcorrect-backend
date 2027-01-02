@@ -7,9 +7,12 @@ import (
 	"net/http"
 
 	"jpcorrect-backend/internal/domain"
+	"jpcorrect-backend/internal/repository"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // decodeMistakeInput decodes the legacy Mistake request body and returns the
@@ -50,6 +53,37 @@ func validMistakeCorrectionSource(v domain.MistakeCorrectionSource) bool {
 		return true
 	}
 	return false
+}
+
+// validateMistakeUpdateEnums checks the enum fields the request itself
+// supplied, before any database transaction is opened.
+func validateMistakeUpdateEnums(mistake *domain.Mistake, provided map[string]json.RawMessage) error {
+	if _, ok := provided["confidence"]; ok && !validMistakeConfidence(mistake.Confidence) {
+		return errorWithMessage(domain.ErrInvalidRequest,
+			"confidence must be one of low, medium, high")
+	}
+	if _, ok := provided["latest_correction_source"]; ok && !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
+		return errorWithMessage(domain.ErrInvalidRequest,
+			"latest_correction_source must be one of initial, chatbot")
+	}
+	return nil
+}
+
+// applyMistakeOmittedFields copies the stored v1.2 fields for keys the legacy
+// request omitted, so a full-row Save never blanks them.
+func applyMistakeOmittedFields(mistake *domain.Mistake, provided map[string]json.RawMessage, existing *domain.Mistake) {
+	if _, ok := provided["confidence"]; !ok {
+		mistake.Confidence = existing.Confidence
+	}
+	if _, ok := provided["latest_correction_source"]; !ok {
+		mistake.LatestCorrectionSource = existing.LatestCorrectionSource
+	}
+	if _, ok := provided["latest_correction_text"]; !ok {
+		mistake.LatestCorrectionText = existing.LatestCorrectionText
+	}
+	if _, ok := provided["interacted_at"]; !ok {
+		mistake.InteractedAt = existing.InteractedAt
+	}
 }
 
 // @Summary Get a mistake by ID
@@ -155,60 +189,71 @@ func (a *API) MistakeUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	// Check if record exists first
-	existing, err := a.mistakeRepo.GetByID(c.Request.Context(), id)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			writeError(c, errorWithMessage(domain.ErrNotFound, "Mistake not found"))
-			return
-		}
-		writeError(c, err)
-		return
-	}
-
+	// Decode and validate the HTTP body before opening any database
+	// transaction, so a slow request cannot hold a row lock while its body is
+	// still arriving.
 	mistake, provided, err := decodeMistakeInput(c)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
-
-	// Spec §2.1 fields omitted by legacy clients keep their stored values: a
-	// full-row Save must not blank the enums or clear the latest correction.
-	if _, ok := provided["confidence"]; ok {
-		if !validMistakeConfidence(mistake.Confidence) {
-			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
-				"confidence must be one of low, medium, high"))
-			return
-		}
-	} else {
-		mistake.Confidence = existing.Confidence
-	}
-
-	if _, ok := provided["latest_correction_source"]; ok {
-		if !validMistakeCorrectionSource(mistake.LatestCorrectionSource) {
-			writeError(c, errorWithMessage(domain.ErrInvalidRequest,
-				"latest_correction_source must be one of initial, chatbot"))
-			return
-		}
-	} else {
-		mistake.LatestCorrectionSource = existing.LatestCorrectionSource
-	}
-
-	if _, ok := provided["latest_correction_text"]; !ok {
-		mistake.LatestCorrectionText = existing.LatestCorrectionText
-	}
-	if _, ok := provided["interacted_at"]; !ok {
-		mistake.InteractedAt = existing.InteractedAt
-	}
-
-	mistake.ID = id
-	if err := a.mistakeRepo.Update(c.Request.Context(), mistake); err != nil {
-		if errors.Is(err, domain.ErrDuplicateEntry) {
-			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Mistake already exists"))
-			return
-		}
+	if err := validateMistakeUpdateEnums(mistake, provided); err != nil {
 		writeError(c, err)
 		return
+	}
+
+	if a.db != nil {
+		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			var existing domain.Mistake
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&existing, "id = ?", id).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+
+			applyMistakeOmittedFields(mistake, provided, &existing)
+
+			mistake.ID = id
+			if err := tx.Omit(clause.Associations).Save(mistake).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "Mistake not found"))
+				return
+			}
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Mistake already exists"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
+	} else {
+		existing, err := a.mistakeRepo.GetByID(c.Request.Context(), id)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "Mistake not found"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
+
+		// Spec §2.1 fields omitted by legacy clients keep their stored values:
+		// a full-row Save must not blank the enums or clear the latest correction.
+		applyMistakeOmittedFields(mistake, provided, existing)
+
+		mistake.ID = id
+		if err := a.mistakeRepo.Update(c.Request.Context(), mistake); err != nil {
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Mistake already exists"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
 	}
 
 	// Return updated object

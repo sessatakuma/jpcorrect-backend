@@ -7,9 +7,12 @@ import (
 	"net/http"
 
 	"jpcorrect-backend/internal/domain"
+	"jpcorrect-backend/internal/repository"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // practiceRequest distinguishes omitted fields from explicit nulls on PUT.
@@ -21,61 +24,90 @@ type practiceRequest struct {
 	Kind       json.RawMessage `json:"kind"`
 }
 
-// activity_id and kind carry forward on PUT, and so do the v1.2 fields that
-// only a practice Event may carry. All other fields keep their existing
-// replacement semantics, and the caller sets the path ID.
-func bindPractice(c *gin.Context, existing *domain.Event) (*domain.Event, error) {
+func validPracticeMode(mode domain.EventMode) bool {
+	return mode == domain.EventModeReport || mode == domain.EventModeConversation
+}
+
+// decodePracticeInput reads and parses the HTTP body before any database work.
+// It validates every field the request itself supplies; fields that can be
+// inherited from the stored row (activity_id, kind, mode, recording/step
+// fields on PUT) are filled in later from the locked row.
+func decodePracticeInput(c *gin.Context) (*domain.Event, map[string]json.RawMessage, error) {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
 	}
 
 	var input *practiceRequest
 	// Decode before validation so a JSON null never reaches Gin's struct validator.
 	if err := json.Unmarshal(body, &input); err != nil {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
 	}
 	if input == nil {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, "practice data is required")
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "practice data is required")
 	}
 	var provided map[string]json.RawMessage
 	if err := json.Unmarshal(body, &provided); err != nil {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, err.Error())
 	}
 
 	practice := &input.Event
 	if input.ActivityID != nil {
 		var raw string
 		if err := json.Unmarshal(input.ActivityID, &raw); err != nil {
-			return nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must be a valid UUID")
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must be a valid UUID")
 		}
 		id, err := uuid.Parse(raw)
 		if err != nil || uuid.Validate(raw) != nil {
-			return nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must be a valid UUID")
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must be a valid UUID")
 		}
 		practice.ActivityID = id
-	} else if existing != nil {
-		practice.ActivityID = existing.ActivityID
-	}
-	if practice.ActivityID == uuid.Nil {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id is required")
 	}
 
 	if input.Kind != nil {
 		if err := json.Unmarshal(input.Kind, &practice.Kind); err != nil {
-			return nil, errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
 		}
-	} else if existing != nil {
+		if practice.Kind == "" {
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "kind is required")
+		}
+		if practice.Kind != domain.EventKindPractice && practice.Kind != domain.EventKindReview {
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
+		}
+	}
+
+	if _, ok := provided["mode"]; ok && !validPracticeMode(practice.Mode) {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "mode must be report or conversation")
+	}
+
+	return practice, provided, nil
+}
+
+// applyPracticeInput fills the fields the request omitted from the latest
+// stored row (or leaves them for the caller on create) and checks the derived
+// invariants that do not need the Activity row.
+func applyPracticeInput(practice *domain.Event, provided map[string]json.RawMessage, existing *domain.Event) error {
+	if _, ok := provided["activity_id"]; !ok && existing != nil {
+		practice.ActivityID = existing.ActivityID
+	}
+	if practice.ActivityID == uuid.Nil {
+		return errorWithMessage(domain.ErrInvalidRequest, "activity_id is required")
+	}
+
+	if _, ok := provided["kind"]; !ok && existing != nil {
 		practice.Kind = existing.Kind
 	}
 	if practice.Kind == "" {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, "kind is required")
+		return errorWithMessage(domain.ErrInvalidRequest, "kind is required")
 	}
 	if practice.Kind != domain.EventKindPractice && practice.Kind != domain.EventKindReview {
-		return nil, errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
+		return errorWithMessage(domain.ErrInvalidRequest, "kind must be practice or review")
 	}
 
 	if existing != nil {
+		if _, ok := provided["mode"]; !ok {
+			practice.Mode = existing.Mode
+		}
 		if _, ok := provided["current_step"]; !ok {
 			practice.CurrentStep = existing.CurrentStep
 		}
@@ -93,15 +125,49 @@ func bindPractice(c *gin.Context, existing *domain.Event) (*domain.Event, error)
 		}
 	}
 
+	if practice.Mode != "" && !validPracticeMode(practice.Mode) {
+		return errorWithMessage(domain.ErrInvalidRequest, "mode must be report or conversation")
+	}
+
 	// Spec §2.1: recording audit fields belong only to the practice Event,
 	// whether they arrived in this request or survived from the stored row
 	// when a practice Event is converted to a review Event.
 	if practice.Kind == domain.EventKindReview &&
 		(practice.RecordingStartedBy != nil || practice.RecordingStartedAt != nil || practice.RecordingEndedAt != nil) {
-		return nil, errorWithMessage(domain.ErrInvalidRequest,
+		return errorWithMessage(domain.ErrInvalidRequest,
 			"recording audit fields are only allowed for practice events")
 	}
-	return practice, nil
+	return nil
+}
+
+// lookupPracticeActivityMode loads the target Activity's authoritative mode.
+// A missing Activity keeps the previous FK violation behaviour: callers render
+// ErrHasRelatedRecords as 409 RELATED_RECORDS_EXIST.
+func lookupPracticeActivityMode(db *gorm.DB, activityID uuid.UUID) (domain.ActivityMode, error) {
+	var activity domain.Activity
+	if err := db.First(&activity, "id = ?", activityID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", domain.ErrHasRelatedRecords
+		}
+		return "", repository.MapGormError(err)
+	}
+	return activity.Mode, nil
+}
+
+// applyPracticeMode enforces spec §2.1 / §2.2: Activity.mode is the source of
+// truth, so a POST that omits mode mirrors it and any explicit or inherited
+// mode that differs from it is rejected.
+func applyPracticeMode(practice *domain.Event, provided map[string]json.RawMessage, existing *domain.Event, activityMode domain.ActivityMode) error {
+	if _, explicit := provided["mode"]; !explicit && existing == nil {
+		practice.Mode = domain.EventMode(activityMode)
+	}
+	if !validPracticeMode(practice.Mode) {
+		return errorWithMessage(domain.ErrInvalidRequest, "mode must be report or conversation")
+	}
+	if practice.Mode != domain.EventMode(activityMode) {
+		return errorWithMessage(domain.ErrInvalidRequest, "mode must match activity mode")
+	}
+	return nil
 }
 
 // @Summary Get a practice by ID
@@ -148,10 +214,27 @@ func (a *API) PracticeGetHandler(c *gin.Context) {
 // @Security BearerAuth
 // @Router /v1/practices [post]
 func (a *API) PracticeCreateHandler(c *gin.Context) {
-	practice, err := bindPractice(c, nil)
+	practice, provided, err := decodePracticeInput(c)
 	if err != nil {
 		writeError(c, err)
 		return
+	}
+
+	if err := applyPracticeInput(practice, provided, nil); err != nil {
+		writeError(c, err)
+		return
+	}
+
+	if a.db != nil {
+		activityMode, err := lookupPracticeActivityMode(a.db.WithContext(c.Request.Context()), practice.ActivityID)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if err := applyPracticeMode(practice, provided, nil, activityMode); err != nil {
+			writeError(c, err)
+			return
+		}
 	}
 
 	if err := a.eventRepo.Create(c.Request.Context(), practice); err != nil {
@@ -187,31 +270,82 @@ func (a *API) PracticeUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	// Check if record exists first
-	existing, err := a.eventRepo.GetByID(c.Request.Context(), id)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			writeError(c, errorWithMessage(domain.ErrNotFound, "Practice not found"))
-			return
-		}
-		writeError(c, err)
-		return
-	}
-
-	practice, err := bindPractice(c, existing)
+	// Decode and validate the body before opening any database transaction, so
+	// a slow request cannot hold a row lock while its body is still arriving.
+	practice, provided, err := decodePracticeInput(c)
 	if err != nil {
 		writeError(c, err)
 		return
 	}
+	if practice.Kind == domain.EventKindReview &&
+		(practice.RecordingStartedBy != nil || practice.RecordingStartedAt != nil || practice.RecordingEndedAt != nil) {
+		writeError(c, errorWithMessage(domain.ErrInvalidRequest,
+			"recording audit fields are only allowed for practice events"))
+		return
+	}
 
-	practice.ID = id
-	if err := a.eventRepo.Update(c.Request.Context(), practice); err != nil {
-		if errors.Is(err, domain.ErrDuplicateEntry) {
-			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
+	if a.db != nil {
+		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			var existing domain.Event
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&existing, "id = ?", id).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+
+			if err := applyPracticeInput(practice, provided, &existing); err != nil {
+				return err
+			}
+			activityMode, err := lookupPracticeActivityMode(tx, practice.ActivityID)
+			if err != nil {
+				return err
+			}
+			if err := applyPracticeMode(practice, provided, &existing, activityMode); err != nil {
+				return err
+			}
+
+			practice.ID = id
+			if err := tx.Omit(clause.Associations).Save(practice).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "Practice not found"))
+				return
+			}
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
+				return
+			}
+			writeError(c, err)
 			return
 		}
-		writeError(c, err)
-		return
+	} else {
+		existing, err := a.eventRepo.GetByID(c.Request.Context(), id)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "Practice not found"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
+
+		if err := applyPracticeInput(practice, provided, existing); err != nil {
+			writeError(c, err)
+			return
+		}
+
+		practice.ID = id
+		if err := a.eventRepo.Update(c.Request.Context(), practice); err != nil {
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
 	}
 
 	// Return updated object
