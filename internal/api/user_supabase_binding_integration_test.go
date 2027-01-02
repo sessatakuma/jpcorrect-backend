@@ -27,7 +27,7 @@ func newUserBindingTestEnv(t *testing.T) (*gin.Engine, *gorm.DB) {
 	t.Helper()
 
 	db := testutil.NewPostgresDB(t)
-	api := NewAPI("", "", http.DefaultTransport.(*http.Transport).Clone(), db, "", nil)
+	api := NewAPI("", "", "", http.DefaultTransport.(*http.Transport).Clone(), db, "", nil)
 	t.Cleanup(api.Close)
 
 	gin.SetMode(gin.TestMode)
