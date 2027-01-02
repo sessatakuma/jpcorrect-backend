@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"net/url"
 	"strconv"
 	"time"
 
@@ -74,7 +75,12 @@ type pageResponse[T any] struct {
 //     Canonical means the exact bytes the server encodes: the decoder's
 //     tolerated CR/LF and non-zero tail bits are rejected, and the id must pass
 //     uuid.Validate as well as uuid.Parse because Parse ignores the outer bytes
-//     of a bracketed 38-byte string.
+//     of a bracketed 38-byte string. A created_at timezone suffix must be "Z"
+//     or a well-formed ±HH:MM (HH 00–23, MM 00–59); time.Parse alone accepts
+//     out-of-range offsets such as +00:60 and normalises them;
+//   - a raw query string that fails url.ParseQuery (for example an invalid
+//     percent-encoding such as ?limit=%ZZ) is malformed in the same way instead
+//     of silently dropping the undecodable parameter.
 //
 // Every error returned is already wrapped for writeError, so a handler only has
 // to writeError(c, err) and return.
@@ -84,9 +90,14 @@ type pageResponse[T any] struct {
 // (still valid) page, and it grants no access beyond whatever filters the
 // handler already applies.
 func parsePageQuery(c *gin.Context) (pageQuery, error) {
+	values, err := url.ParseQuery(c.Request.URL.RawQuery)
+	if err != nil {
+		return pageQuery{}, errorWithMessage(domain.ErrInvalidRequest, "query string is malformed")
+	}
+
 	limit := defaultPageLimit
 
-	if raw := c.Query("limit"); raw != "" {
+	if raw := values.Get("limit"); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 {
 			return pageQuery{}, errorWithMessage(domain.ErrInvalidRequest, "limit must be a positive integer")
@@ -96,7 +107,7 @@ func parsePageQuery(c *gin.Context) (pageQuery, error) {
 
 	query := pageQuery{Limit: limit}
 
-	if raw := c.Query("cursor"); raw != "" {
+	if raw := values.Get("cursor"); raw != "" {
 		cursor, err := decodePageCursor(raw)
 		if err != nil {
 			return pageQuery{}, err
@@ -186,7 +197,7 @@ func decodePageCursor(raw string) (*repository.PageCursor, error) {
 	}
 
 	createdAt, err := time.Parse(pageCursorTimeLayout, decoded.CreatedAt)
-	if err != nil {
+	if err != nil || !validCursorTimeZoneOffset(decoded.CreatedAt) {
 		return nil, errorWithMessage(domain.ErrInvalidRequest, "cursor has an invalid created_at")
 	}
 
@@ -202,4 +213,34 @@ func decodePageCursor(raw string) (*repository.PageCursor, error) {
 	}
 
 	return &repository.PageCursor{CreatedAt: createdAt.UTC(), ID: id}, nil
+}
+
+// validCursorTimeZoneOffset reports whether the timezone suffix of a
+// created_at string is "Z" or a well-formed ±HH:MM with the hour in 00–23 and
+// the minute in 00–59. time.Parse with the Z07:00 layout accepts and
+// normalises out-of-range offsets such as +00:60 and +24:00, so the suffix is
+// checked explicitly to keep the accepted cursor form canonical.
+func validCursorTimeZoneOffset(raw string) bool {
+	// len("2006-01-02T15:04:05.000000"): the fixed prefix before the zone.
+	const zoneStart = len("2006-01-02T15:04:05.000000")
+	if len(raw) <= zoneStart {
+		return false
+	}
+
+	zone := raw[zoneStart:]
+	if zone == "Z" {
+		return true
+	}
+	if len(zone) != len("+09:00") || (zone[0] != '+' && zone[0] != '-') || zone[3] != ':' {
+		return false
+	}
+
+	isDigit := func(b byte) bool { return b >= '0' && b <= '9' }
+	if !isDigit(zone[1]) || !isDigit(zone[2]) || !isDigit(zone[4]) || !isDigit(zone[5]) {
+		return false
+	}
+
+	hour := int(zone[1]-'0')*10 + int(zone[2]-'0')
+	minute := int(zone[4]-'0')*10 + int(zone[5]-'0')
+	return hour <= 23 && minute <= 59
 }

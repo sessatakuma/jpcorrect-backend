@@ -125,6 +125,26 @@ func TestParsePageQueryLimit(t *testing.T) {
 	}
 }
 
+// TestParsePageQueryMalformedQueryString proves invalid percent-encoding in
+// the raw query string is rejected with 400 INVALID_REQUEST rather than being
+// silently dropped as a missing parameter.
+func TestParsePageQueryMalformedQueryString(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, rawQuery := range []string{
+		"?limit=%ZZ",
+		"?cursor=%ZZ",
+		"?limit=5&other=%ZZ",
+	} {
+		t.Run(rawQuery, func(t *testing.T) {
+			query, err := parsePageQuery(newPageQueryContext(t, rawQuery))
+
+			requireInvalidRequest(t, err, rawQuery)
+			assert.Equal(t, pageQuery{}, query)
+		})
+	}
+}
+
 // TestParsePageQueryCursor proves a cursor the server produced parses back into
 // the same position, with microsecond precision.
 func TestParsePageQueryCursor(t *testing.T) {
@@ -177,6 +197,28 @@ func TestParsePageQueryCursorAcceptsLegalUUIDForms(t *testing.T) {
 			assert.Equal(t, id, query.Cursor.ID)
 		})
 	}
+}
+
+// TestParsePageQueryCursorAcceptsLegalTimezoneOffset proves a cursor carrying a
+// well-formed RFC3339 offset is still accepted and normalised to UTC.
+func TestParsePageQueryCursorAcceptsLegalTimezoneOffset(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	id := uuid.MustParse("8b0d3a3e-1f6f-4f0e-9a3e-2b7c1d4e5f60")
+	payload, err := json.Marshal(pageCursorPayload{
+		CreatedAt: "2026-10-19T12:34:56.000000+09:00",
+		ID:        id.String(),
+	})
+	require.NoError(t, err)
+	cursor := base64.RawURLEncoding.EncodeToString(payload)
+
+	query, err := parsePageQuery(newPageQueryContext(t, "?cursor="+cursor))
+	require.NoError(t, err)
+	require.NotNil(t, query.Cursor)
+
+	want := time.Date(2026, 10, 19, 3, 34, 56, 0, time.UTC)
+	assert.True(t, want.Equal(query.Cursor.CreatedAt), "a legal offset is converted to the same instant in UTC")
+	assert.Equal(t, id, query.Cursor.ID)
 }
 
 // TestParsePageQueryMalformedCursor covers every way a cursor can be broken:
@@ -240,6 +282,23 @@ func TestParsePageQueryMalformedCursor(t *testing.T) {
 		{
 			name:            "created_at that is not a timestamp",
 			cursor:          cursorWith(`{"created_at":"yesterday","id":"` + id.String() + `"}`),
+			wantMessagePart: "created_at",
+		},
+		{
+			// time.Parse accepts and normalises +00:60 to +01:00, so the
+			// offset itself must be validated.
+			name:            "created_at with out-of-range offset minutes",
+			cursor:          cursorWith(`{"created_at":"2026-10-19T12:34:56.000000+00:60","id":"` + id.String() + `"}`),
+			wantMessagePart: "created_at",
+		},
+		{
+			name:            "created_at with out-of-range offset hours",
+			cursor:          cursorWith(`{"created_at":"2026-10-19T12:34:56.000000+24:00","id":"` + id.String() + `"}`),
+			wantMessagePart: "created_at",
+		},
+		{
+			name:            "created_at with negative out-of-range offset minutes",
+			cursor:          cursorWith(`{"created_at":"2026-10-19T12:34:56.000000-00:60","id":"` + id.String() + `"}`),
 			wantMessagePart: "created_at",
 		},
 		{
@@ -493,6 +552,8 @@ func TestPaginatedRequestErrorsUseEnvelope(t *testing.T) {
 		"/things?limit=0",
 		"/things?limit=-10",
 		"/things?cursor=%21%21not-base64%21%21",
+		"/things?limit=%ZZ",
+		"/things?cursor=%ZZ",
 	} {
 		rec := serve(target)
 		require.Equal(t, http.StatusBadRequest, rec.Code, target)
@@ -507,11 +568,15 @@ func TestPaginatedRequestErrorsUseEnvelope(t *testing.T) {
 	badUUID := base64.RawURLEncoding.EncodeToString([]byte(
 		`{"created_at":"2026-10-19T12:34:56.000000Z","id":"x0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0z"}`,
 	))
+	badOffset := base64.RawURLEncoding.EncodeToString([]byte(
+		`{"created_at":"2026-10-19T12:34:56.000000+00:60","id":"` + id.String() + `"}`,
+	))
 	newlineCursor := valid[:4] + "\n" + valid[4:]
 	tailCursor := nonCanonicalBase64Tail(t, valid)
 
 	for _, cursor := range []string{
 		badUUID,
+		badOffset,
 		newlineCursor,
 		tailCursor,
 	} {
