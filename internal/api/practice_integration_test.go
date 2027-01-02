@@ -127,6 +127,77 @@ func reloadPracticeEvent(t *testing.T, db *gorm.DB, id uuid.UUID) domain.Event {
 	return event
 }
 
+func reloadPracticeActivity(t *testing.T, db *gorm.DB, id uuid.UUID) domain.Activity {
+	t.Helper()
+
+	var activity domain.Activity
+	require.NoError(t, db.WithContext(context.Background()).First(&activity, "id = ?", id).Error)
+	return activity
+}
+
+// beginActivityModeUpdate opens a transaction that changes Activity.mode but
+// leaves the row locked and uncommitted until the caller commits it.
+func beginActivityModeUpdate(t *testing.T, db *gorm.DB, activityID uuid.UUID, mode domain.ActivityMode) *gorm.DB {
+	t.Helper()
+
+	tx := db.WithContext(context.Background()).Begin()
+	require.NoError(t, tx.Error)
+	require.NoError(t, tx.Model(&domain.Activity{}).Where("id = ?", activityID).
+		Update("mode", mode).Error)
+	return tx
+}
+
+// waitForBlockedActivityShareLock waits until another session is blocked on a
+// FOR SHARE query, proving the practice write is waiting for the Activity lock
+// instead of reading an uncommitted mode.
+func waitForBlockedActivityShareLock(t *testing.T, db *gorm.DB, timeout time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		var count int64
+		err := db.WithContext(context.Background()).Raw(`
+			SELECT count(*)
+			FROM pg_stat_activity
+			WHERE state = 'active'
+			  AND wait_event_type = 'Lock'
+			  AND pid <> pg_backend_pid()
+			  AND query ILIKE '%FOR SHARE%'`).Scan(&count).Error
+		require.NoError(t, err)
+		if count > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("request did not wait for the Activity FOR SHARE lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func startPracticeRequest(router *gin.Engine, method, target, body string) <-chan *httptest.ResponseRecorder {
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(method, target, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		done <- rec
+	}()
+	return done
+}
+
+func awaitPracticeResponse(t *testing.T, done <-chan *httptest.ResponseRecorder, timeout time.Duration) *httptest.ResponseRecorder {
+	t.Helper()
+
+	select {
+	case rec := <-done:
+		return rec
+	case <-time.After(timeout):
+		t.Fatal("practice request did not complete")
+		return nil
+	}
+}
+
 // TestPracticeCreateValidatesRequiredFields pins spec §2.1 / §3.4.3: a raw
 // create must supply a non-zero activity_id and a practice or review kind, and
 // an invalid request must fail before any write.
@@ -563,20 +634,18 @@ func TestPracticeRejectsModeMismatchAndInvalidValues(t *testing.T) {
 		}
 	})
 
-	t.Run("update rejects stored mode inconsistent with activity", func(t *testing.T) {
+	t.Run("update syncs stored mode to activity when mode omitted", func(t *testing.T) {
 		router, db, activityID := newPracticeTestEnv(t)
 		event := newPracticeEventWithMode(t, db, activityID, domain.EventKindPractice, domain.EventModeConversation, "inconsistent")
 
-		body := `{"title":"should not write","start_time":"2026-02-01T00:00:00Z"}`
+		body := `{"title":"synced","start_time":"2026-02-01T00:00:00Z"}`
 		rec := servePracticeRequest(t, router, http.MethodPut, "/v1/practices/"+event.ID.String(), body)
 
-		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-		env := decodeEnvelope(t, rec)
-		assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 
 		stored := reloadPracticeEvent(t, db, event.ID)
-		assert.Equal(t, "inconsistent", stored.Title)
-		assert.Equal(t, domain.EventModeConversation, stored.Mode)
+		assert.Equal(t, "synced", stored.Title)
+		assert.Equal(t, domain.EventModeReport, stored.Mode, "omitted mode mirrors the Activity mode")
 	})
 }
 
@@ -634,4 +703,190 @@ func TestPracticeInterleavedUpdatesPreserveConcurrentAuditAndStepFields(t *testi
 	assert.True(t, secondEnded.Equal(*stored.RecordingEndedAt))
 	assert.Equal(t, 4, stored.CurrentStep)
 	assert.JSONEq(t, `[30,40]`, string(stored.StepDurations))
+}
+
+// TestPracticeUpdateRejectsInvalidBodyBeforeLookup pins that request-supplied
+// invalid values are rejected in decodePracticeInput before any transaction or
+// row lookup, so a nonexistent Event ID returns 400 INVALID_REQUEST instead of
+// 404.
+func TestPracticeUpdateRejectsInvalidBodyBeforeLookup(t *testing.T) {
+	router, db, _ := newPracticeTestEnv(t)
+	nonexistentID := uuid.New()
+
+	cases := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "zero activity_id",
+			body: `{"title":"should not write","activity_id":"00000000-0000-0000-0000-000000000000","start_time":"2026-02-01T00:00:00Z"}`,
+		},
+		{
+			name: "zero recording_started_by",
+			body: `{"title":"should not write","recording_started_by":"00000000-0000-0000-0000-000000000000","start_time":"2026-02-01T00:00:00Z"}`,
+		},
+		{
+			name: "empty kind",
+			body: `{"title":"should not write","kind":"","start_time":"2026-02-01T00:00:00Z"}`,
+		},
+		{
+			name: "unsupported kind",
+			body: `{"title":"should not write","kind":"discussion","start_time":"2026-02-01T00:00:00Z"}`,
+		},
+		{
+			name: "invalid mode",
+			body: `{"title":"should not write","mode":"discussion","start_time":"2026-02-01T00:00:00Z"}`,
+		},
+		{
+			name: "review with recording audit",
+			body: fmt.Sprintf(`{"title":"should not write","kind":"review","recording_started_by":"%s","start_time":"2026-02-01T00:00:00Z"}`, uuid.New()),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := servePracticeRequest(t, router, http.MethodPut,
+				"/v1/practices/"+nonexistentID.String(), tc.body)
+
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			env := decodeEnvelope(t, rec)
+			assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+		})
+	}
+
+	var count int64
+	require.NoError(t, db.WithContext(context.Background()).Model(&domain.Event{}).Count(&count).Error)
+	assert.Zero(t, count, "rejected updates must not write an Event row")
+}
+
+// TestPracticeWritesWaitForActivityModeChange pins spec §2.1 / §2.2: a POST or
+// PUT must wait for a concurrent Activity.mode change to commit before reading
+// the mode. After it commits, an explicit stale mode is rejected and an omitted
+// mode mirrors the latest committed mode, leaving Event.mode consistent.
+func TestPracticeWritesWaitForActivityModeChange(t *testing.T) {
+	const startTime = "2026-01-01T00:00:00Z"
+
+	t.Run("create rejects stale explicit mode", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		tx := beginActivityModeUpdate(t, db, activityID, domain.ActivityModeConversation)
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		body := fmt.Sprintf(
+			`{"title":"stale create","activity_id":"%s","kind":"practice","start_time":"%s","mode":"report"}`,
+			activityID, startTime)
+		done := startPracticeRequest(router, http.MethodPost, "/v1/practices", body)
+
+		waitForBlockedActivityShareLock(t, db, 5*time.Second)
+		require.NoError(t, tx.Commit().Error)
+		committed = true
+
+		rec := awaitPracticeResponse(t, done, 5*time.Second)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		env := decodeEnvelope(t, rec)
+		assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+		var count int64
+		require.NoError(t, db.WithContext(context.Background()).Model(&domain.Event{}).Count(&count).Error)
+		assert.Zero(t, count, "a stale create must not write an Event row")
+	})
+
+	t.Run("create omitted mode mirrors committed activity mode", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		tx := beginActivityModeUpdate(t, db, activityID, domain.ActivityModeConversation)
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		body := fmt.Sprintf(
+			`{"title":"omitted create","activity_id":"%s","kind":"practice","start_time":"%s"}`,
+			activityID, startTime)
+		done := startPracticeRequest(router, http.MethodPost, "/v1/practices", body)
+
+		waitForBlockedActivityShareLock(t, db, 5*time.Second)
+		require.NoError(t, tx.Commit().Error)
+		committed = true
+
+		rec := awaitPracticeResponse(t, done, 5*time.Second)
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+		var created domain.Event
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+		assert.Equal(t, domain.EventModeConversation, created.Mode)
+
+		stored := reloadPracticeEvent(t, db, created.ID)
+		assert.Equal(t, domain.EventModeConversation, stored.Mode)
+		assert.Equal(t, activityID, stored.ActivityID)
+		assert.Equal(t, domain.ActivityModeConversation,
+			reloadPracticeActivity(t, db, activityID).Mode)
+	})
+
+	t.Run("update rejects stale explicit mode", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+		tx := beginActivityModeUpdate(t, db, activityID, domain.ActivityModeConversation)
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		body := `{"title":"stale update","start_time":"2026-02-01T00:00:00Z","mode":"report"}`
+		done := startPracticeRequest(router, http.MethodPut,
+			"/v1/practices/"+event.ID.String(), body)
+
+		waitForBlockedActivityShareLock(t, db, 5*time.Second)
+		require.NoError(t, tx.Commit().Error)
+		committed = true
+
+		rec := awaitPracticeResponse(t, done, 5*time.Second)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		env := decodeEnvelope(t, rec)
+		assert.Equal(t, "INVALID_REQUEST", env.Error.Code)
+
+		stored := reloadPracticeEvent(t, db, event.ID)
+		assert.Equal(t, "original", stored.Title, "a rejected update must not write any field")
+		assert.Equal(t, domain.EventModeReport, stored.Mode)
+	})
+
+	t.Run("update omitted mode mirrors committed activity mode", func(t *testing.T) {
+		router, db, activityID := newPracticeTestEnv(t)
+		event := newPracticeEvent(t, db, activityID, domain.EventKindPractice, "original")
+		tx := beginActivityModeUpdate(t, db, activityID, domain.ActivityModeConversation)
+		committed := false
+		defer func() {
+			if !committed {
+				_ = tx.Rollback()
+			}
+		}()
+
+		body := `{"title":"omitted update","start_time":"2026-02-01T00:00:00Z"}`
+		done := startPracticeRequest(router, http.MethodPut,
+			"/v1/practices/"+event.ID.String(), body)
+
+		waitForBlockedActivityShareLock(t, db, 5*time.Second)
+		require.NoError(t, tx.Commit().Error)
+		committed = true
+
+		rec := awaitPracticeResponse(t, done, 5*time.Second)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+		var updated domain.Event
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+		assert.Equal(t, domain.EventModeConversation, updated.Mode)
+
+		stored := reloadPracticeEvent(t, db, event.ID)
+		assert.Equal(t, "omitted update", stored.Title)
+		assert.Equal(t, domain.EventModeConversation, stored.Mode)
+		assert.Equal(t, domain.ActivityModeConversation,
+			reloadPracticeActivity(t, db, activityID).Mode)
+	})
 }

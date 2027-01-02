@@ -61,6 +61,9 @@ func decodePracticeInput(c *gin.Context) (*domain.Event, map[string]json.RawMess
 		if err != nil || uuid.Validate(raw) != nil {
 			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must be a valid UUID")
 		}
+		if id == uuid.Nil {
+			return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "activity_id must not be zero")
+		}
 		practice.ActivityID = id
 	}
 
@@ -78,6 +81,17 @@ func decodePracticeInput(c *gin.Context) (*domain.Event, map[string]json.RawMess
 
 	if _, ok := provided["mode"]; ok && !validPracticeMode(practice.Mode) {
 		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "mode must be report or conversation")
+	}
+
+	if _, ok := provided["recording_started_by"]; ok &&
+		practice.RecordingStartedBy != nil && *practice.RecordingStartedBy == uuid.Nil {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest, "recording_started_by must not be zero")
+	}
+
+	if practice.Kind == domain.EventKindReview &&
+		(practice.RecordingStartedBy != nil || practice.RecordingStartedAt != nil || practice.RecordingEndedAt != nil) {
+		return nil, nil, errorWithMessage(domain.ErrInvalidRequest,
+			"recording audit fields are only allowed for practice events")
 	}
 
 	return practice, provided, nil
@@ -140,12 +154,16 @@ func applyPracticeInput(practice *domain.Event, provided map[string]json.RawMess
 	return nil
 }
 
-// lookupPracticeActivityMode loads the target Activity's authoritative mode.
-// A missing Activity keeps the previous FK violation behaviour: callers render
-// ErrHasRelatedRecords as 409 RELATED_RECORDS_EXIST.
-func lookupPracticeActivityMode(db *gorm.DB, activityID uuid.UUID) (domain.ActivityMode, error) {
+// lookupPracticeActivityMode locks the target Activity FOR SHARE and loads its
+// authoritative mode. Locking it in the same transaction as the Event write
+// prevents a concurrent Activity.mode update from committing in between, so the
+// Event always mirrors the latest committed mode. A missing Activity keeps the
+// previous FK violation behaviour: callers render ErrHasRelatedRecords as 409
+// RELATED_RECORDS_EXIST.
+func lookupPracticeActivityMode(tx *gorm.DB, activityID uuid.UUID) (domain.ActivityMode, error) {
 	var activity domain.Activity
-	if err := db.First(&activity, "id = ?", activityID).Error; err != nil {
+	if err := tx.Clauses(clause.Locking{Strength: "SHARE"}).
+		First(&activity, "id = ?", activityID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return "", domain.ErrHasRelatedRecords
 		}
@@ -155,10 +173,10 @@ func lookupPracticeActivityMode(db *gorm.DB, activityID uuid.UUID) (domain.Activ
 }
 
 // applyPracticeMode enforces spec §2.1 / §2.2: Activity.mode is the source of
-// truth, so a POST that omits mode mirrors it and any explicit or inherited
+// truth, so an omitted mode mirrors it on both POST and PUT and any explicit
 // mode that differs from it is rejected.
-func applyPracticeMode(practice *domain.Event, provided map[string]json.RawMessage, existing *domain.Event, activityMode domain.ActivityMode) error {
-	if _, explicit := provided["mode"]; !explicit && existing == nil {
+func applyPracticeMode(practice *domain.Event, provided map[string]json.RawMessage, activityMode domain.ActivityMode) error {
+	if _, explicit := provided["mode"]; !explicit {
 		practice.Mode = domain.EventMode(activityMode)
 	}
 	if !validPracticeMode(practice.Mode) {
@@ -226,24 +244,39 @@ func (a *API) PracticeCreateHandler(c *gin.Context) {
 	}
 
 	if a.db != nil {
-		activityMode, err := lookupPracticeActivityMode(a.db.WithContext(c.Request.Context()), practice.ActivityID)
+		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			activityMode, err := lookupPracticeActivityMode(tx, practice.ActivityID)
+			if err != nil {
+				return err
+			}
+			if err := applyPracticeMode(practice, provided, activityMode); err != nil {
+				return err
+			}
+			if practice.ID == uuid.Nil {
+				practice.ID = uuid.New()
+			}
+			if err := tx.Omit(clause.Associations).Create(practice).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+			return nil
+		})
 		if err != nil {
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
+				return
+			}
 			writeError(c, err)
 			return
 		}
-		if err := applyPracticeMode(practice, provided, nil, activityMode); err != nil {
+	} else {
+		if err := a.eventRepo.Create(c.Request.Context(), practice); err != nil {
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
+				return
+			}
 			writeError(c, err)
 			return
 		}
-	}
-
-	if err := a.eventRepo.Create(c.Request.Context(), practice); err != nil {
-		if errors.Is(err, domain.ErrDuplicateEntry) {
-			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "Event already exists"))
-			return
-		}
-		writeError(c, err)
-		return
 	}
 
 	c.JSON(http.StatusCreated, practice)
@@ -277,12 +310,6 @@ func (a *API) PracticeUpdateHandler(c *gin.Context) {
 		writeError(c, err)
 		return
 	}
-	if practice.Kind == domain.EventKindReview &&
-		(practice.RecordingStartedBy != nil || practice.RecordingStartedAt != nil || practice.RecordingEndedAt != nil) {
-		writeError(c, errorWithMessage(domain.ErrInvalidRequest,
-			"recording audit fields are only allowed for practice events"))
-		return
-	}
 
 	if a.db != nil {
 		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
@@ -299,7 +326,7 @@ func (a *API) PracticeUpdateHandler(c *gin.Context) {
 			if err != nil {
 				return err
 			}
-			if err := applyPracticeMode(practice, provided, &existing, activityMode); err != nil {
+			if err := applyPracticeMode(practice, provided, activityMode); err != nil {
 				return err
 			}
 
