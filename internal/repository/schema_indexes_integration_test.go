@@ -57,21 +57,38 @@ func TestSchemaIndexes(t *testing.T) {
 		{table: "activity", index: "idx_activity_youtube_status", columns: "(youtube_status)"},
 		{table: "activity", index: "idx_activity_guild_sequence", unique: true, columns: "(guild_id, sequence_number)"},
 		{table: "activity", index: "idx_activity_guild_id", columns: "(guild_id)"},
+		{table: "activity", index: "idx_activity_deleted_at", columns: "(deleted_at)"},
+
+		// ActivityReporter has no secondary index beyond its composite PK.
 
 		// Event: one practice + one review Event per Activity.
 		{table: "event", index: "idx_event_activity_kind", unique: true, columns: "(activity_id, kind)"},
 		{table: "event", index: "idx_event_activity_id", columns: "(activity_id)"},
+		{table: "event", index: "idx_event_deleted_at", columns: "(deleted_at)"},
 
 		// User mapping and guild invite lookups.
 		{table: "user", index: "idx_user_supabase_user_id", unique: true, columns: "(supabase_user_id)"},
 		{table: "user", index: "idx_user_email", unique: true, columns: "(email)"},
+		{table: "user", index: "idx_user_deleted_at", columns: "(deleted_at)"},
+		{table: "guild", index: "idx_guild_deleted_at", columns: "(deleted_at)"},
 		{table: "invite_link", index: "idx_invite_link_token", unique: true, columns: "(token)"},
 		{table: "invite_link", index: "idx_invite_link_guild_expires", columns: "(guild_id, expires_at)"},
+		{table: "join_request", index: "idx_join_request_guild_id", columns: "(guild_id)"},
+		{table: "join_request", index: "idx_join_request_user_id", columns: "(user_id)"},
 		{table: "join_request", index: "idx_join_request_user_status_pending",
 			columns: "user_id, status", partial: "WHERE (status = 'pending'::text)"},
 
+		// Existing transcript and mistake lookups.
+		{table: "transcript", index: "idx_transcript_event_id", columns: "(event_id)"},
+		{table: "transcript", index: "idx_transcript_user_id", columns: "(user_id)"},
+		{table: "mistake", index: "idx_mistake_event_id", columns: "(event_id)"},
+		{table: "mistake", index: "idx_mistake_user_id", columns: "(user_id)"},
+
 		// Feedback and review.
 		{table: "feedback_progress", index: "idx_feedback_progress_activity_status", columns: "(activity_id, status)"},
+		{table: "selected_sentence", index: "idx_selected_sentence_activity_id", columns: "(activity_id)"},
+		{table: "selected_sentence", index: "idx_selected_sentence_mistake_id", columns: "(mistake_id)"},
+		{table: "selected_sentence", index: "idx_selected_sentence_selected_by_user_id", columns: "(selected_by_user_id)"},
 		{table: "selected_sentence", index: "idx_selected_sentence_mistake_user",
 			unique: true, columns: "(mistake_id, selected_by_user_id)"},
 		{table: "selected_sentence", index: "idx_selected_sentence_user_activity",
@@ -80,10 +97,19 @@ func TestSchemaIndexes(t *testing.T) {
 			columns: "(activity_id, mistake_id)"},
 
 		// Feed.
+		{table: "feed_post", index: "idx_feed_post_guild_id", columns: "(guild_id)"},
+		{table: "feed_post", index: "idx_feed_post_created_at", columns: "(created_at)"},
+		{table: "feed_post", index: "idx_feed_post_deleted_at", columns: "(deleted_at)"},
 		{table: "feed_post", index: "idx_feed_post_guild_created", columns: "(guild_id, created_at DESC)"},
+		{table: "feed_comment", index: "idx_feed_comment_post_id", columns: "(post_id)"},
+		{table: "feed_comment", index: "idx_feed_comment_created_at", columns: "(created_at)"},
+		{table: "feed_comment", index: "idx_feed_comment_deleted_at", columns: "(deleted_at)"},
 		{table: "feed_comment", index: "idx_feed_comment_post_created", columns: "(post_id, created_at)"},
 
 		// Notifications.
+		{table: "notification", index: "idx_notification_user_id", columns: "(user_id)"},
+		{table: "notification", index: "idx_notification_read_at", columns: "(read_at)"},
+		{table: "notification", index: "idx_notification_created_at", columns: "(created_at)"},
 		{table: "notification", index: "idx_notification_user_read_created",
 			columns: "(user_id, read_at, created_at DESC)"},
 		{table: "notification", index: "idx_notification_user_unread",
@@ -91,12 +117,29 @@ func TestSchemaIndexes(t *testing.T) {
 		{table: "notification", index: "idx_notification_outbox_id", unique: true, columns: "(outbox_id)"},
 		{table: "notification_outbox", index: "idx_notification_outbox_dedup_key",
 			unique: true, columns: "(dedup_key)"},
+		{table: "notification_outbox", index: "idx_notification_outbox_recipient_user_id",
+			columns: "(recipient_user_id)"},
 		{table: "push_subscription", index: "idx_push_subscription_endpoint",
 			unique: true, columns: "(endpoint)"},
+		{table: "push_subscription", index: "idx_push_subscription_user_id", columns: "(user_id)"},
 
 		// AI analysis idempotency key.
 		{table: "ai_analysis_submission", index: "idx_ai_analysis_submission_activity_id",
 			unique: true, columns: "(activity_id)"},
+
+		// Topic bank.
+		{table: "topic", index: "idx_topic_deleted_at", columns: "(deleted_at)"},
+
+		// Billing.
+		{table: "chatbot_usage", index: "idx_chatbot_usage_user_id", columns: "(user_id)"},
+		{table: "chatbot_usage", index: "idx_chatbot_usage_activity_id", columns: "(activity_id)"},
+		{table: "chatbot_usage", index: "idx_chatbot_usage_created_at", columns: "(created_at)"},
+
+		// Recording.
+		{table: "recording_session", index: "idx_recording_session_activity_id", columns: "(activity_id)"},
+		{table: "recording_session", index: "idx_recording_session_event_id", columns: "(event_id)"},
+		{table: "recording_asset", index: "idx_recording_asset_recording_session_id",
+			columns: "(recording_session_id)"},
 	}
 
 	byTable := make(map[string]map[string]string)

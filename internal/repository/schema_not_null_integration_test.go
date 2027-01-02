@@ -28,15 +28,19 @@ func TestStateAndScalarDefaultColumnsAreNotNull(t *testing.T) {
 		{"activity", "status"},
 		{"activity", "ai_status"},
 		{"activity", "youtube_status"},
+		{"activity", "status_entered_at"},
 		{"feedback_progress", "status"},
 		{"join_request", "status"},
 		{"mistake", "confidence"},
 		{"mistake", "latest_correction_source"},
 		{"notification_outbox", "status"},
 		{"notification_outbox", "attempt_count"},
+		{"event", "activity_id"},
+		{"event", "kind"},
 		{"event", "current_step"},
 		{"guild_default_slot", "timezone"},
 		{"selected_sentence", "is_degraded"},
+		{"topic", "difficulty"},
 	}
 
 	for _, c := range columns {

@@ -7,9 +7,12 @@ import (
 	"time"
 
 	"jpcorrect-backend/internal/domain"
+	"jpcorrect-backend/internal/repository"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // @Summary Get a user by ID
@@ -99,6 +102,9 @@ func (a *API) UserCreateHandler(c *gin.Context) {
 		return
 	}
 
+	// supabase_user_id is the identity binding looked up from JWT.sub
+	// (spec §1.2, §2.1). The legacy route is open to system administrators
+	// only (spec §1.3, §3.15), so an admin may bind a whole row here.
 	if err := a.userRepo.Create(c.Request.Context(), &user); err != nil {
 		if errors.Is(err, domain.ErrDuplicateEntry) {
 			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "User already exists"))
@@ -139,30 +145,70 @@ func (a *API) UserUpdateHandler(c *gin.Context) {
 		return
 	}
 
-	_, err = a.userRepo.GetByID(c.Request.Context(), id)
-	if err != nil {
-		if errors.Is(err, domain.ErrNotFound) {
-			writeError(c, errorWithMessage(domain.ErrNotFound, "User not found"))
-			return
-		}
-		writeError(c, err)
-		return
-	}
-
+	// Decode and validate the HTTP body before opening any database
+	// transaction, so a slow request cannot hold a row lock while its body is
+	// still arriving.
 	var user domain.User
 	if err := c.ShouldBindJSON(&user); err != nil {
 		writeError(c, errorWithMessage(domain.ErrInvalidRequest, err.Error()))
 		return
 	}
 
-	user.ID = id
-	if err := a.userRepo.Update(c.Request.Context(), &user); err != nil {
-		if errors.Is(err, domain.ErrDuplicateEntry) {
-			writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "User already exists"))
+	// The raw update replaces every column it binds (spec §3.15), including
+	// supabase_user_id, but omitting the field must keep the existing mapping
+	// instead of clearing it through the full-row Save.
+	if a.db != nil {
+		err := a.db.WithContext(c.Request.Context()).Transaction(func(tx *gorm.DB) error {
+			var existing domain.User
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+				First(&existing, "id = ?", id).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+
+			if user.SupabaseUserID == nil {
+				user.SupabaseUserID = existing.SupabaseUserID
+			}
+			user.ID = id
+			if err := tx.Omit(clause.Associations).Save(&user).Error; err != nil {
+				return repository.MapGormError(err)
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "User not found"))
+				return
+			}
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "User already exists"))
+				return
+			}
+			writeError(c, err)
 			return
 		}
-		writeError(c, err)
-		return
+	} else {
+		existing, err := a.userRepo.GetByID(c.Request.Context(), id)
+		if err != nil {
+			if errors.Is(err, domain.ErrNotFound) {
+				writeError(c, errorWithMessage(domain.ErrNotFound, "User not found"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
+
+		if user.SupabaseUserID == nil {
+			user.SupabaseUserID = existing.SupabaseUserID
+		}
+		user.ID = id
+		if err := a.userRepo.Update(c.Request.Context(), &user); err != nil {
+			if errors.Is(err, domain.ErrDuplicateEntry) {
+				writeError(c, errorWithMessage(domain.ErrDuplicateEntry, "User already exists"))
+				return
+			}
+			writeError(c, err)
+			return
+		}
 	}
 
 	updated, err := a.userRepo.GetByID(c.Request.Context(), id)

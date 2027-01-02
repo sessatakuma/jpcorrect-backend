@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
@@ -527,102 +528,187 @@ func TestNullableForeignKeysAcceptNull(t *testing.T) {
 	})
 }
 
-// TestSchemaColumnDefaults verifies the defaults of spec §2 by inserting a row
-// that omits them and reading the stored values back.
+// TestSchemaColumnDefaults verifies the defaults of spec §2 by inserting rows
+// with raw SQL that explicitly omits the tested columns and reading the stored
+// values back. Raw INSERTs bypass GORM's Create path, so a missing PostgreSQL
+// DEFAULT cannot be masked by GORM or Go filling in zero values.
 func TestSchemaColumnDefaults(t *testing.T) {
 	db := testutil.NewPostgresDB(t)
 	ctx := context.Background()
 	f := newSchemaFixture(t, db)
 
-	reloadActivity := func(t *testing.T, id uuid.UUID) domain.Activity {
+	insert := func(t *testing.T, query string, args ...any) {
 		t.Helper()
-		var stored domain.Activity
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", id).Error)
-		return stored
+		require.NoError(t, db.WithContext(ctx).Exec(query, args...).Error)
 	}
 
 	t.Run("activity status columns", func(t *testing.T) {
-		row := f.newActivity(2)
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO activity (id, guild_id, sequence_number, mode, status_entered_at)
+			 VALUES (?, ?, ?, ?, ?)`,
+			id, f.guild, 100, domain.ActivityModeReport, time.Now().UTC())
 
-		stored := reloadActivity(t, row.ID)
-		assert.Equal(t, domain.ActivityStatusPendingPractice, stored.Status)
-		assert.Equal(t, domain.AIStatusPending, stored.AIStatus)
-		assert.Equal(t, domain.YouTubeStatusPending, stored.YouTubeStatus)
+		var stored struct {
+			Status        string `gorm:"column:status"`
+			AIStatus      string `gorm:"column:ai_status"`
+			YouTubeStatus string `gorm:"column:youtube_status"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT status, ai_status, youtube_status FROM activity WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.ActivityStatusPendingPractice), stored.Status)
+		assert.Equal(t, string(domain.AIStatusPending), stored.AIStatus)
+		assert.Equal(t, string(domain.YouTubeStatusPending), stored.YouTubeStatus)
 	})
 
 	t.Run("mistake confidence and correction source", func(t *testing.T) {
-		row := f.newMistake()
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO mistake (id, event_id, user_id, origin_text, fixed_text)
+			 VALUES (?, ?, ?, ?, ?)`,
+			id, f.event, f.user1, "これはです", "これはです。")
 
-		var stored domain.Mistake
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", row.ID).Error)
-		assert.Equal(t, domain.MistakeConfidenceMedium, stored.Confidence)
-		assert.Equal(t, domain.MistakeCorrectionSourceInitial, stored.LatestCorrectionSource)
+		var stored struct {
+			Confidence             string     `gorm:"column:confidence"`
+			LatestCorrectionSource string     `gorm:"column:latest_correction_source"`
+			LatestCorrectionText   *string    `gorm:"column:latest_correction_text"`
+			InteractedAt           *time.Time `gorm:"column:interacted_at"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT confidence, latest_correction_source, latest_correction_text, interacted_at
+				FROM mistake WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.MistakeConfidenceMedium), stored.Confidence)
+		assert.Equal(t, string(domain.MistakeCorrectionSourceInitial), stored.LatestCorrectionSource)
 		assert.Nil(t, stored.LatestCorrectionText)
 		assert.Nil(t, stored.InteractedAt)
 	})
 
 	t.Run("notification_outbox dispatch columns", func(t *testing.T) {
-		row := f.newOutbox()
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO notification_outbox
+			 (id, dedup_key, kind, aggregate_type, aggregate_id, recipient_user_id, payload)
+			 VALUES (?, ?, ?, ?, ?, ?, CAST(? AS jsonb))`,
+			id, uuid.NewString(), "activity_created", "activity", f.activity, f.user1,
+			`{"deeplink":"/activities/1"}`)
 
-		var stored domain.NotificationOutbox
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", row.ID).Error)
-		assert.Equal(t, domain.NotificationOutboxStatusPending, stored.Status)
+		var stored struct {
+			Status        string     `gorm:"column:status"`
+			AttemptCount  int        `gorm:"column:attempt_count"`
+			NextAttemptAt *time.Time `gorm:"column:next_attempt_at"`
+			LastError     *string    `gorm:"column:last_error"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT status, attempt_count, next_attempt_at, last_error
+				FROM notification_outbox WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.NotificationOutboxStatusPending), stored.Status)
 		assert.Zero(t, stored.AttemptCount)
 		assert.Nil(t, stored.NextAttemptAt)
 		assert.Nil(t, stored.LastError)
 	})
 
 	t.Run("topic difficulty", func(t *testing.T) {
-		row := f.newTopic()
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO topic (id, kind, title_jp) VALUES (?, ?, ?)`,
+			id, domain.TopicKindAnnounce, "フィクスチャのお題")
 
-		var stored domain.Topic
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", row.ID).Error)
-		assert.Equal(t, domain.TopicDifficultyMedium, stored.Difficulty)
+		var stored struct {
+			Difficulty string `gorm:"column:difficulty"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT difficulty FROM topic WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.TopicDifficultyMedium), stored.Difficulty)
 	})
 
 	t.Run("feedback_progress status", func(t *testing.T) {
-		row := f.newFeedbackProgress(f.activity, f.user2)
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		insert(t,
+			`INSERT INTO feedback_progress (activity_id, user_id) VALUES (?, ?)`,
+			f.activity, f.user2)
 
-		var stored domain.FeedbackProgress
-		require.NoError(t, db.WithContext(ctx).First(&stored,
-			"activity_id = ? AND user_id = ?", row.ActivityID, row.UserID).Error)
-		assert.Equal(t, domain.FeedbackProgressStatusNotStarted, stored.Status)
+		var stored struct {
+			Status      string     `gorm:"column:status"`
+			StartedAt   *time.Time `gorm:"column:started_at"`
+			CompletedAt *time.Time `gorm:"column:completed_at"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT status, started_at, completed_at FROM feedback_progress
+				WHERE activity_id = ? AND user_id = ?`, f.activity, f.user2).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.FeedbackProgressStatusNotStarted), stored.Status)
 		assert.Nil(t, stored.StartedAt)
 		assert.Nil(t, stored.CompletedAt)
 	})
 
 	t.Run("join_request status", func(t *testing.T) {
-		row := f.newJoinRequest(f.guild, f.user2)
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO join_request (id, guild_id, user_id) VALUES (?, ?, ?)`,
+			id, f.guild, f.user2)
 
-		var stored domain.JoinRequest
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", row.ID).Error)
-		assert.Equal(t, domain.JoinRequestStatusPending, stored.Status)
+		var stored struct {
+			Status string `gorm:"column:status"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT status FROM join_request WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Equal(t, string(domain.JoinRequestStatusPending), stored.Status)
 	})
 
 	t.Run("selected_sentence is_degraded", func(t *testing.T) {
-		row := f.newSelectedSentence(f.activity, f.mistake, f.user2)
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO selected_sentence (id, activity_id, mistake_id, selected_by_user_id)
+			 VALUES (?, ?, ?, ?)`,
+			id, f.activity, f.mistake, f.user2)
 
-		var stored domain.SelectedSentence
-		require.NoError(t, db.WithContext(ctx).First(&stored, "id = ?", row.ID).Error)
+		var stored struct {
+			IsDegraded       bool       `gorm:"column:is_degraded"`
+			RevealedAt       *time.Time `gorm:"column:revealed_at"`
+			RevealedByUserID *string    `gorm:"column:revealed_by_user_id"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT is_degraded, revealed_at, revealed_by_user_id::text AS revealed_by_user_id
+				FROM selected_sentence WHERE id = ?`, id).
+			Scan(&stored).Error)
 		assert.False(t, stored.IsDegraded)
 		assert.Nil(t, stored.RevealedAt)
 		assert.Nil(t, stored.RevealedByUserID)
 	})
 
 	t.Run("guild_default_slot timezone", func(t *testing.T) {
-		row := f.newGuildDefaultSlot(f.guild)
-		require.NoError(t, db.WithContext(ctx).Create(row).Error)
+		insert(t,
+			`INSERT INTO guild_default_slot (guild_id, day_of_week, time_of_day)
+			 VALUES (?, ?, CAST(? AS time))`,
+			f.guild, 3, "20:00:00")
 
-		var stored domain.GuildDefaultSlot
-		require.NoError(t, db.WithContext(ctx).First(&stored, "guild_id = ?", row.GuildID).Error)
+		var stored struct {
+			Timezone string `gorm:"column:timezone"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT timezone FROM guild_default_slot WHERE guild_id = ?`, f.guild).
+			Scan(&stored).Error)
 		assert.Equal(t, "Asia/Taipei", stored.Timezone)
+	})
+
+	t.Run("event current_step", func(t *testing.T) {
+		id := uuid.New()
+		insert(t,
+			`INSERT INTO event (id, activity_id, kind, title, start_time)
+			 VALUES (?, ?, ?, ?, ?)`,
+			id, f.activity, domain.EventKindReview, "default step event", time.Now().UTC())
+
+		var stored struct {
+			CurrentStep int `gorm:"column:current_step"`
+		}
+		require.NoError(t, db.WithContext(ctx).
+			Raw(`SELECT current_step FROM event WHERE id = ?`, id).
+			Scan(&stored).Error)
+		assert.Zero(t, stored.CurrentStep)
 	})
 }
 
